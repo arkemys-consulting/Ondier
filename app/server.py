@@ -31,7 +31,7 @@ import podcast_youtube_audio as youtube
 import video_matching
 
 WEB = Path(__file__).parent / 'web'
-VERSION = '1.2.3'
+VERSION = '1.2.4'
 EDITORIAL = Path(__file__).parent / 'editorial'
 ORIGIN = os.environ['ONDIER_ORIGIN'].rstrip('/')
 OWNER = os.environ.get('ONDIER_OWNER', '').casefold()

@@ -14,6 +14,7 @@ services:
       ONDIER_WORKERS: ${ONDIER_WORKERS:-1}
     volumes:
       - './data:/data'
+    init: true
     restart: unless-stopped
     read_only: true
     tmpfs:
