@@ -44,6 +44,7 @@ def secret_file(name):
 
 TOKEN = secret_file('ONDIER_CONTENTS_TOKEN_FILE')
 SETUP_KEY = secret_file('ONDIER_SETUP_KEY_FILE')
+POCKET_PROXY_KEY = secret_file('ONDIER_POCKET_PROXY_KEY_FILE')
 origin_parts = urlsplit(ORIGIN)
 local_http = origin_parts.scheme == 'http' and origin_parts.hostname in ('localhost', '127.0.0.1', '::1')
 if (not (origin_parts.scheme == 'https' or local_http) or not origin_parts.hostname or
@@ -61,7 +62,7 @@ IMPORT_JOBS = {}
 LIST_FEED = re.compile(r'/lists/([0-9a-f]{32})/([0-9a-f]{40})\.xml')
 LOGINS = {}
 ACCOUNT_COOKIE = "ondier_session"
-if len(KEY) < 32 or (TOKEN and len(TOKEN) < 32) or (SETUP_KEY and len(SETUP_KEY) < 32):
+if len(KEY) < 32 or (TOKEN and len(TOKEN) < 32) or (SETUP_KEY and len(SETUP_KEY) < 32) or (POCKET_PROXY_KEY and len(POCKET_PROXY_KEY) < 32):
     raise RuntimeError('Configure strong Ondier secrets.')
 if not (OWNER or SETUP_KEY):
     raise RuntimeError('Configure an initial account setup key or a Tailscale owner.')
@@ -414,6 +415,26 @@ class Handler(BaseHTTPRequestHandler):
     def set_account_cookie(self, value='', max_age=0):
         self.account_cookie_header = f'{ACCOUNT_COOKIE}={value}; Path=/;{COOKIE_SECURE} HttpOnly; SameSite=Strict; Max-Age={max_age}'
 
+    def pocket_id_sign_in(self):
+        if not POCKET_PROXY_KEY:
+            raise LookupError
+        if self.command != 'GET':
+            return self.reply(405, {'error': 'This sign-in accepts GET only.'})
+        header = self.headers.get_all('X-Ondier-Pocket-Proxy', [])
+        if len(header) != 1 or not hmac.compare_digest(header[0].encode(), POCKET_PROXY_KEY.encode()):
+            return self.reply(401, {'error': 'Sign in through Pocket ID.'})
+        result = ACCOUNTS.issue_owner_session()
+        if result is None:
+            return self.reply(409, {'error': 'Configure the Ondier owner account first.'})
+        _, token = result
+        self.set_account_cookie(token, ACCOUNTS.session_ttl)
+        self.send_response(303)
+        self.send_header('Location', ORIGIN + '/')
+        self.send_header('Set-Cookie', self.account_cookie_header)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
     def account_api(self, path):
         method = self.command
         account = self.session_account()
@@ -526,6 +547,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {'service':'Ondier','status':'ok','version':VERSION})
         try:
             query = {k: v[0] for k, v in parse_qs(target.query, max_num_fields=12).items()}
+            if path == '/auth/pocket-id':
+                return self.pocket_id_sign_in()
             if path in ('/index.php/login/v2', '/index.php/login/v2/poll', '/login/v2', '/login/v2/poll') or LOGIN.fullmatch(path):
                 return self.nextcloud_login(path)
             if self.command in ('GET', 'HEAD'):

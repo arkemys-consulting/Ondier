@@ -102,6 +102,12 @@ class Accounts:
         db.execute('INSERT INTO sessions VALUES (?, ?)', (self.digest(token), now + self.session_ttl))
         return self.identity(username), token
 
+    def issue_owner_session(self):
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            owner = self.owner(db)
+            return self.issue_session(db, owner[0]) if owner else None
+
     def authenticate(self, token, api=False):
         if not token or len(token) > 100 or (api and not token.startswith('ond_')):
             return None
