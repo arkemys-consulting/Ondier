@@ -987,11 +987,91 @@ function resetSession() {
   progress = {};
   ++request;
 }
+// The callback lands here before the same-origin, session-bound exchange.
+// Do not keep the code in history or browser storage.
+let googleCallback = null;
+if (location.pathname === '/auth/google/callback') {
+  const params = new URLSearchParams(location.search);
+  googleCallback = {code:params.get('code'), state:params.get('state')};
+  history.replaceState(null, '', '/#music');
+}
+
+async function googleMusic(callback) {
+  const path = '/api/account/music';
+  const heading = node('h2','YouTube Music');
+  const message = status('Checking connection…');
+  openDialog(heading, message);
+  try {
+    let failure = '';
+    if (callback) {
+      try { await api(path + '/finish', callback); }
+      catch (error) { failure = error.message; }
+    }
+    const state = await api(path);
+    if (!signedIn || !message.isConnected) return;
+    const form = node('form','','account-form');
+    const file = node('input');
+    file.type = 'file';
+    file.accept = '.json,application/json';
+    const submit = node('button', state.connected ? 'Change Google Account' : 'Connect Google', 'add');
+    if (!state.configured) {
+      const setup = node('p','Enable YouTube Data API v3 and create a Web application client in ');
+      setup.append(anchor('Google Cloud', 'https://console.cloud.google.com/auth/clients'), '.');
+      setup.querySelector('a').target = '_blank';
+      const url = node('input');
+      url.readOnly = true;
+      url.value = state.redirectURI;
+      url.onclick = () => url.select();
+      file.required = true;
+      form.append(setup, field('Authorized redirect URI', url), field('OAuth client JSON', file));
+    }
+    form.append(node('p', state.connected ? 'Google connected · Playlists available in Roan' :
+      'Roan reads your YouTube playlists through Ondier.'), submit);
+    form.onsubmit = async event => {
+      event.preventDefault();
+      submit.disabled = true;
+      message.textContent = '';
+      try {
+        const payload = {};
+        if (file.files.length) {
+          const selected = file.files[0];
+          if (selected.size > 65536) throw Error('Select the Google web client JSON file.');
+          let web;
+          try { web = JSON.parse(await selected.text()).web; } catch {}
+          if (!web?.client_id || !web.client_secret) throw Error('Select a Web application OAuth client JSON file.');
+          if (!web.redirect_uris?.includes(state.redirectURI)) throw Error('Register the redirect URI above and download the updated JSON.');
+          payload.client = {client_id:web.client_id, client_secret:web.client_secret};
+        }
+        const {url} = await api(path + '/start', payload);
+        if (signedIn && form.isConnected) location.assign(url);
+      } catch (error) { message.textContent = error.message; submit.disabled = false; }
+    };
+    if (state.configured) {
+      form.append(button(state.connected ? 'Disconnect Google' : 'Remove OAuth Client', async () => {
+        if (!confirm('Remove the Google connection and OAuth client from Ondier for all devices?')) return;
+        try { await api(path, undefined, 'DELETE'); await googleMusic(); }
+        catch (error) { message.textContent = error.message; }
+      },'danger'));
+    }
+    message.textContent = failure;
+    dc.replaceChildren(heading, form, message);
+  } catch (error) { message.textContent = error.message; }
+}
+
 function enterLibrary() {
   setSignedIn(true);
   const connect = new URLSearchParams(location.search).get('connect');
   if (connect && /^[A-Za-z0-9_-]{32}$/.test(connect)) location.replace('/connect/' + connect);
-  else { library(); checkNotifications(); }
+  else {
+    library();
+    checkNotifications();
+    if (location.hash === '#music') {
+      history.replaceState(null, '', '/');
+      const callback = googleCallback;
+      googleCallback = null;
+      googleMusic(callback);
+    }
+  }
 }
 
 async function checkNotifications() {
@@ -1660,6 +1740,7 @@ function libraryTools() {
     group('Library',[button('Import OPML', () => navigate(opmlImport)),
       anchor('Export OPML','/library.opml','quiet'),anchor('Download Backup','/api/backup','quiet')]),
     group('Connections',[button('Sync Setup', () => navigate(syncSetup)),
+      button('YouTube Music', () => navigate(googleMusic)),
       button('API Keys', () => navigate(keys))]),
     group('Account',[button('Sign Out', () => {dialog.close();signOut();},'danger')]),
     version);

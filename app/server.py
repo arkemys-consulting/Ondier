@@ -30,9 +30,10 @@ import podcast_videos
 import podcast_youtube_audio as youtube
 import video_matching
 import music
+import google_music
 
 WEB = Path(__file__).parent / 'web'
-VERSION = '1.2.8'
+VERSION = '1.2.9'
 EDITORIAL = Path(__file__).parent / 'editorial'
 ORIGIN = os.environ['ONDIER_ORIGIN'].rstrip('/')
 OWNER = os.environ.get('ONDIER_OWNER', '').casefold()
@@ -67,6 +68,9 @@ if len(KEY) < 32 or (TOKEN and len(TOKEN) < 32) or (SETUP_KEY and len(SETUP_KEY)
     raise RuntimeError('Configure strong Ondier secrets.')
 if not (OWNER or SETUP_KEY):
     raise RuntimeError('Configure an initial account setup key or a Tailscale owner.')
+
+
+GOOGLE_MUSIC = google_music.GoogleMusic(ORIGIN, podcasts.ROOT, KEY)
 
 
 def current():
@@ -475,6 +479,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {'account': account, 'setup': False})
         if not account:
             return self.reply(401, {'error': 'Sign in to Ondier.'})
+        if path in ('/api/account/music', '/api/account/music/start', '/api/account/music/finish'):
+            body = self.read_json(8192) if method == 'POST' else None
+            return self.reply(*GOOGLE_MUSIC.account(method, path.removeprefix('/api/account/music'),
+                                                    self.session_token(), body))
         if path == '/api/account/logout' and method == 'POST':
             ACCOUNTS.logout(self.session_token())
             self.set_account_cookie()
@@ -579,6 +587,8 @@ class Handler(BaseHTTPRequestHandler):
                     if status != 200:
                         return self.reply(status, data)
                     return podcast_streams.send_resource(self, data['path'], head=self.command == 'HEAD')
+                if path == google_music.CALLBACK:
+                    path = '/'
                 if path in ('/', '/app.js', '/style.css', '/logo.svg', '/logo.png', '/hls.js'):
                     file = WEB / (path[1:] or 'index.html')
                     return self.send_body(200, file.read_bytes(), mimetypes.guess_type(file)[0], head=self.command == 'HEAD')
@@ -637,6 +647,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != 'GET':
             raise LookupError
         if path == '/music':
+            if query.get('kind') in ('library', 'personal'):
+                if not self.api_account():
+                    return self.reply(403, {'error': 'Use an Ondier account API key for personal playlists.'})
+                return self.reply(*GOOGLE_MUSIC.native(query['kind'], query.get('id', '')))
             if query.get('kind') == 'artwork':
                 return self.send_body(*music.cover(query.get('id', '')))
             return self.reply(*music.endpoint(query))
