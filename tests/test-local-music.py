@@ -27,8 +27,9 @@ class LocalMusic(unittest.TestCase):
 
     def test_metadata(self):
         song = dict(id='123', title='Track', artist='Artist', albumId='456',
-                    duration=125, suffix='flac', samplingRate=192000, bitDepth=24)
+                    duration=125, discNumber=2, track=1, suffix='flac', samplingRate=192000, bitDepth=24)
         track = music.item(song)
+        self.assertEqual((track['discNumber'], track['trackNumber']), (2, 1))
         self.assertEqual(track['duration'], '2:05')
         self.assertEqual(track['localFormat'], 'FLAC · 24-bit · 192 kHz')
         self.assertEqual(track['albumID'], 'local-456')

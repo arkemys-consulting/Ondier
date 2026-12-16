@@ -53,6 +53,7 @@ def item(row, album=False):
             details.append(str(row.get('bitRate', 0)) + ' kbps')
     result.update(duration=f'{seconds//60}:{seconds%60:02}', localSeconds=seconds,
                   localFormat=' · '.join(details), localExtension='flac' if suffix == 'dsf' else suffix,
+                  discNumber=row.get('discNumber'), trackNumber=row.get('track'),
                   albumID='local-' + row['albumId'], albumTitle=row.get('album'))
     return result
 
