@@ -1,5 +1,6 @@
 """Private Navidrome catalogue and byte-range relay."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -58,10 +59,24 @@ def item(row, album=False):
     return result
 
 
+def album_source(identifier):
+    # Subsonic mediaType describes the song, not the physical release.
+    # An optional library-side index of MEDIA tags keeps provenance separate from codec.
+    try:
+        index = json.loads((CACHE.parent / 'music-sources.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    source = index.get(identifier) if isinstance(index, dict) else None
+    return source if source in ('SACD', 'BD', 'CD', 'WEB', 'Vinyle') else None
+
+
 def page(identifier=None):
     if identifier:
         album = call('getAlbum', id=identifier)['album']
         items = [item(song) for song in album.get('song', [])]
+        if source := album_source(identifier):
+            for track in items:
+                track['localSource'] = source
         header = item(album, True)
         return dict(title=header['title'], subtitle=header['subtitle'], image=header['image'],
                     sections=[dict(title='Songs', items=items)])

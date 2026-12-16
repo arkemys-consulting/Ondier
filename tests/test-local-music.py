@@ -25,6 +25,14 @@ class LocalMusic(unittest.TestCase):
         handler.send_header.assert_any_call('Content-Range', 'bytes 1-3/8')
         self.assertEqual(handler.wfile.getvalue(), b'LaC')
 
+    def test_source(self):
+        with TemporaryDirectory() as folder, patch.object(music, 'CACHE', Path(folder) / 'music-pcm'):
+            self.assertIsNone(music.album_source('album'))
+            (Path(folder) / 'music-sources.json').write_text('{"album":"BD","other":"FLAC"}')
+            self.assertEqual(music.album_source('album'), 'BD')
+            self.assertIsNone(music.album_source('other'))
+            self.assertIsNone(music.album_source('absent'))
+
     def test_metadata(self):
         song = dict(id='123', title='Track', artist='Artist', albumId='456',
                     duration=125, discNumber=2, track=1, suffix='flac', samplingRate=192000, bitDepth=24)
