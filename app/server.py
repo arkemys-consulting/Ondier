@@ -31,9 +31,10 @@ import podcast_youtube_audio as youtube
 import video_matching
 import music
 import google_music
+import local_music
 
 WEB = Path(__file__).parent / 'web'
-VERSION = '1.2.14'
+VERSION = '1.2.15'
 EDITORIAL = Path(__file__).parent / 'editorial'
 ORIGIN = os.environ['ONDIER_ORIGIN'].rstrip('/')
 OWNER = os.environ.get('ONDIER_OWNER', '').casefold()
@@ -654,6 +655,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != 'GET':
             raise LookupError
         if path == '/music':
+            if query.get('kind', '').startswith('local'):
+                return local_music.serve(self, query['kind'], query.get('id', ''))
             if query.get('kind') in ('library', 'personal'):
                 if not self.api_account():
                     return self.reply(403, {'error': 'Use an Ondier account API key for personal playlists.'})
