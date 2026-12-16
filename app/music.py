@@ -74,6 +74,12 @@ def item(row):
     if row.get("isAvailable") is False or row.get("isAd") or row.get("adId") or row.get("isSponsored"):
         return
     title = row.get("title") or row.get("artist")
+    # Top artist cards carry their browse target inside artists, unlike regular rows.
+    if kind == "artist" and not row.get("browseId") and not row.get("channelId"):
+        credits = row.get("artists") or []
+        if len(credits) == 1 and isinstance(credits[0], dict):
+            title = credits[0].get("name") or title
+            row = dict(row, browseId=credits[0].get("id"))
     if not title or kind not in (None, "song", "video", "album", "artist", "playlist"):
         return
     identifier = row.get("browseId") or row.get("channelId") or ""
@@ -111,6 +117,9 @@ def catalogue(client, kind, value):
     title, subtitle, image = "", "", None
     if kind == "home":
         sections = [shelf(group["title"], group["contents"]) for group in client.get_home(8)]
+    elif kind == "artistSearch":
+        rows = client.search(value, filter="artists", limit=12)
+        sections = [shelf("Artists", [row for row in rows if row.get("resultType") == "artist"])]
     elif kind == "search":
         rows = client.search(value, limit=40)
         sections = [shelf(label, [row for row in rows if row.get("resultType") == key])
@@ -149,7 +158,7 @@ def endpoint(query):
         return podcast_streams.open_youtube_video(value, desktop=query.get("profile") == "mpv")
     if kind == "stream" and podcast_videos.VIDEO_ID.fullmatch(value):
         return podcast_streams.open_music_stream(value)
-    if not (kind == "home" or (kind == "search" and 1 <= len(value) <= 200)
+    if not (kind == "home" or (kind in ("search", "artistSearch") and 1 <= len(value) <= 200)
             or (kind in ("playlist", "album", "artist") and IDENTIFIER.fullmatch(value))):
         return 400, {"error": "Invalid music request."}
     if not SLOTS.acquire(timeout=3):

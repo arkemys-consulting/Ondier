@@ -60,6 +60,15 @@ class MusicTests(unittest.TestCase):
             reply.headers = {"Content-Type": "text/html"}
             self.assertEqual(music.cover(url)[0], 502)
 
+    def test_artist_cards(self):
+        client = Mock()
+        card = dict(resultType="artist", artists=[dict(name="Bedřich Smetana", id="UCuui-siN0wriwbeJH_uYIkA")])
+        client.search.return_value = [card, dict(card, isAd=True), dict(card, artists=[])]
+        for kind in ("search", "artistSearch"):
+            rows = music.catalogue(client, kind, "Smetana")["sections"][0]["items"]
+            self.assertEqual([(i["title"], i["id"]) for i in rows], [("Bedřich Smetana", "UCuui-siN0wriwbeJH_uYIkA")])
+        client.search.assert_called_with("Smetana", filter="artists", limit=12)
+
     def test_uploader_without_artist_profile(self):
         client = Mock()
         client.get_artist.side_effect = KeyError("artist")
