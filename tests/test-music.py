@@ -32,6 +32,14 @@ class MusicTests(unittest.TestCase):
             with self.assertRaises(music.RequestException):
                 music.CatalogueSession().send(Mock(url=url))
 
+    def test_video_uses_music_id_and_desktop_profile(self):
+        with patch.object(relay, "open_youtube_video", return_value=(200, {})) as video:
+            self.assertEqual(music.endpoint(dict(kind="video", id="https://example.org"))[0], 400)
+            video.assert_not_called()
+            self.assertEqual(music.endpoint(dict(kind="video", id="abcdefghijk", profile="mpv"))[0], 200)
+            video.assert_called_once_with("abcdefghijk", desktop=True)
+            self.assertEqual(relay.open_stream("abcdefghijk", index={"links": {}})[0], 404)
+
     def test_artwork_is_restricted(self):
         for url in ("http://i.ytimg.com/image", "https://i.ytimg.com@localhost/test", "https://localhost/",
                     "https://i.ytimg.com.example.org/test", "https://i.ytimg.com:443/"):

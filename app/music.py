@@ -128,6 +128,8 @@ def catalogue(client, kind, value):
 
 def endpoint(query):
     kind, value = query.get("kind"), query.get("id", "").strip()
+    if kind == "video" and podcast_videos.VIDEO_ID.fullmatch(value):
+        return podcast_streams.open_youtube_video(value, desktop=query.get("profile") == "mpv")
     if kind == "stream" and podcast_videos.VIDEO_ID.fullmatch(value):
         return podcast_streams.open_music_stream(value)
     if not (kind == "home" or (kind == "search" and 1 <= len(value) <= 200)
