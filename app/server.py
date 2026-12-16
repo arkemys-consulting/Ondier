@@ -31,7 +31,7 @@ import podcast_youtube_audio as youtube
 import video_matching
 
 WEB = Path(__file__).parent / 'web'
-VERSION = '1.2.4'
+VERSION = '1.2.5'
 EDITORIAL = Path(__file__).parent / 'editorial'
 ORIGIN = os.environ['ONDIER_ORIGIN'].rstrip('/')
 OWNER = os.environ.get('ONDIER_OWNER', '').casefold()
@@ -587,7 +587,8 @@ class Handler(BaseHTTPRequestHandler):
                 account = self.api_account()
                 return self.reply(200, {'service': 'Ondier', **account}) if account else self.reply(
                     401, {'error': 'A valid Ondier API key is required.'})
-            if path.startswith('/podcasts/') or path in ('/documentaries/video-stream', '/trailers/video-stream'):
+            if path.startswith('/podcasts/') or path in ('/documentaries/feed-preview', '/documentaries/video-stream',
+                                                        '/trailers/video-stream'):
                 if not (self.bridge() or self.api_account()):
                     return self.reply(401, {'error':'An access token is required.'})
                 return self.native(path, query)
@@ -653,6 +654,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(*youtube.resolve(query.get('url', '')))
         if path == '/podcasts/youtube-feed':
             return self.reply(*youtube.endpoint(query.get('channel', '')))
+        if path == '/documentaries/feed-preview':
+            return self.reply(*youtube.preview(query.get('channel', '')))
         if path in ('/podcasts/audio-stream', '/documentaries/video-stream'):
             channel, video = query.get('channel'), query.get('v', '')
             archived = False

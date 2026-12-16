@@ -129,7 +129,7 @@ def search_channels(query):
         SLOTS.release()
 
 
-def refresh(channel, previous, now):
+def refresh(channel, previous, now, *, max_pages=MAX_UPLOAD_PAGES):
     key = podcast_videos.key_at(Path(__file__).parent)
     if not key:
         raise ValueError("YouTube is not configured")
@@ -146,7 +146,7 @@ def refresh(channel, previous, now):
     episodes = {}
     checked = set()
     token = ""
-    for _ in range(MAX_UPLOAD_PAGES):
+    for _ in range(max_pages):
         page = api(key, "playlistItems", part="contentDetails", maxResults=50,
                    playlistId=playlist, **({"pageToken": token} if token else {}))
         ids = [item["contentDetails"]["videoId"] for item in page["items"]]
@@ -197,15 +197,42 @@ def refresh(channel, previous, now):
     }
 
 
+def read_cache(path):
+    try:
+        cache = json.loads(path.read_text())
+        return cache if isinstance(cache, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def preview(channel):
+    if not CHANNEL_ID.fullmatch(channel):
+        return 400, {"error": "Invalid YouTube channel ID."}
+    path = podcasts.ROOT / "youtube-audio" / f"{channel}.json"
+    # Full updates replace the file atomically. Readers can use it during a rebuild.
+    cache = read_cache(path)
+    if "feed" in cache:
+        return 200, cache["feed"]
+    if SLOTS.acquire(timeout=3):
+        try:
+            first_page = refresh(channel, {}, time.time(), max_pages=1)
+            if first_page is None:
+                return 404, {"error": "YouTube could not find this channel."}
+            # Keep partial results out of the full cache used for playback validation.
+            return 200, first_page["feed"]
+        except (OSError, ValueError, KeyError):
+            pass
+        finally:
+            SLOTS.release()
+    return 503, {"error": "YouTube could not provide the podcast catalogue."}
+
+
 def endpoint(channel):
     if not CHANNEL_ID.fullmatch(channel):
         return 400, {"error": "Invalid YouTube channel ID."}
     path = podcasts.ROOT / "youtube-audio" / f"{channel}.json"
     with LOCKS[hash(channel) % len(LOCKS)]:
-        try:
-            cache = json.loads(path.read_text())
-        except (OSError, ValueError):
-            cache = {}
+        cache = read_cache(path)
         now = time.time()
         if now - cache.get("checkedAt", 0) >= REFRESH and SLOTS.acquire(timeout=10):
             try:
