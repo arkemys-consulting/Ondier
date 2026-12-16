@@ -111,6 +111,7 @@ class TestGoogle(unittest.TestCase):
     @patch('google_music.requests.get')
     @patch('google_music.requests.post')
     def test_automatic_reuse_after_restart_and_disconnect(self, post, get):
+        self.enterContext(patch('google_music.requests.Session.get', get))
         grant = dict(access_token='test-access', refresh_token='test-refresh', expires_in=3600, scope=SCOPE)
         post.return_value = response(grant)
         playlist = dict(id='PLabc', snippet=dict(title='Private', description='A playlist'))
@@ -156,6 +157,31 @@ class TestGoogle(unittest.TestCase):
         self.start()
         self.assertEqual(self.call('/music?kind=library', self.key)['playlists'], [])
 
+
+    def test_playlist_overlap_and_fresh_membership(self):
+        music = self.connection()
+        music.access = 'fixture'
+        started = threading.Event()
+        ids = [str(n).zfill(11) for n in range(51)]
+        def rows(*args, **kwargs):
+            for key in ids[:50]:
+                yield dict(id=key)
+            self.assertTrue(started.wait(1))
+            yield dict(id=ids[50])
+        def details(url, params, **kwargs):
+            started.set()
+            return response(dict(items=[dict(id=k, contentDetails=dict(duration='PT42S'))
+                                        for k in params['id'].split(',')]))
+        with patch.object(music, 'rows', rows), patch('requests.Session.get', side_effect=details) as get:
+            tracks = music.playlist_tracks('fixture')
+            self.assertEqual([t['id'] for t in tracks], ids)
+            self.assertEqual(get.call_count, 2)
+            with patch.object(music, 'rows', return_value=[dict(id=ids[50]), dict(id=ids[0])]):
+                fresh = music.playlist_tracks('fixture')
+                self.assertEqual(fresh, [dict(id=k, duration='0:42') for k in (ids[50], ids[0])])
+                self.assertEqual(get.call_count, 2)
+            music.reset()
+            self.assertFalse(music.details)
 
     @patch('google_music.requests.get')
     @patch('google_music.requests.post')

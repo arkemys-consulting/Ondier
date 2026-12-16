@@ -1,4 +1,5 @@
 """Google authorization with optional playlist editing for the Ondier owner and their native clients."""
+from concurrent.futures import ThreadPoolExecutor
 from base64 import urlsafe_b64encode
 from hashlib import sha256
 from datetime import datetime
@@ -63,23 +64,19 @@ def recording_credits(description):
                 performers=unique([n for n in artists if n not in composers + excluded] + performers))
 
 
-def add_durations(access, tracks):
-    for start in range(0, len(tracks), 50):
-        batch = tracks[start:start + 50]
-        try:
-            response = requests.get('https://www.googleapis.com/youtube/v3/videos',
-                                    params=dict(part='contentDetails,snippet', id=','.join(t['id'] for t in batch),
-                                                fields='items(id,contentDetails/duration,snippet/description)'),
-                                    headers={'Authorization': 'Bearer ' + access}, timeout=5, allow_redirects=False)
-            if response.status_code != 200:
-                break
-            videos = {v['id']: v for v in response.json()['items']}
-            for track in batch:
-                video = videos.get(track['id'], {})
-                track['duration'] = duration(video.get('contentDetails', {}).get('duration'))
-                track.update(recording_credits(video.get('snippet', {}).get('description', '')))
-        except (requests.RequestException, ValueError, KeyError, TypeError):
-            break  # Keep the playlist playable when metadata is unavailable.
+def video_details(session, access, ids):
+    try:
+        response = session.get('https://www.googleapis.com/youtube/v3/videos',
+                               params=dict(part='contentDetails,snippet', id=','.join(ids),
+                                           fields='items(id,contentDetails/duration,snippet/description)'),
+                               headers={'Authorization': 'Bearer ' + access}, timeout=5, allow_redirects=False)
+        if response.status_code == 200:
+            return {v['id']: dict(duration=duration(v.get('contentDetails', {}).get('duration')),
+                                  **recording_credits(v.get('snippet', {}).get('description', '')))
+                    for v in response.json()['items']}
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        pass
+    return {}  # Missing metadata must not prevent playback.
 
 
 class ConsentRequired(Exception):
@@ -101,6 +98,7 @@ class GoogleMusic:
         self.refresh_at = self.reload_at = 0
         self.lists = []
         self.pending.clear()
+        self.details = {}
 
     def read(self):
         if not self.path.exists():
@@ -215,11 +213,11 @@ class GoogleMusic:
                 return 502, {'error': 'Could not connect to Google. Try again later.'}
 
     @staticmethod
-    def rows(access, resource, **params):
+    def rows(access, resource, *, session=requests, **params):
         query = dict(part='snippet', maxResults=50, **params)
         seen = set()
         for _ in range(100):
-            response = requests.get('https://www.googleapis.com/youtube/v3/' + resource, params=query,
+            response = session.get('https://www.googleapis.com/youtube/v3/' + resource, params=query,
                                     headers={'Authorization': 'Bearer ' + access}, timeout=10,
                                     allow_redirects=False)
             if response.status_code != 200:
@@ -259,6 +257,37 @@ class GoogleMusic:
 
     def playlists(self, access):
         return list(self.rows(access, 'playlists', mine='true'))
+
+    def playlist_tracks(self, playlist):
+        # Called under the account lock. Never cache membership or entry IDs.
+        tracks, metadata, batch, jobs = [], {}, [], []
+        now = time.monotonic()
+        with requests.Session() as pages, requests.Session() as videos, ThreadPoolExecutor(1) as worker:
+            for track in self.rows(self.access, 'playlistItems', session=pages, playlistId=playlist):
+                tracks.append(track)
+                key = track['id']
+                if key in metadata:
+                    continue
+                expires, details = self.details.get(key, (0, {}))
+                if expires > now:
+                    metadata[key] = details
+                    continue
+                metadata[key] = {}
+                batch.append(key)
+                if len(batch) == 50:
+                    jobs.append(worker.submit(video_details, videos, self.access, batch))
+                    batch = []
+            if batch:
+                jobs.append(worker.submit(video_details, videos, self.access, batch))
+            for job in jobs:
+                for key, details in job.result().items():
+                    metadata[key] = details
+                    self.details[key] = (now + 1800, details)
+        while len(self.details) > 4096:
+            del self.details[next(iter(self.details))]
+        for track in tracks:
+            track.update(metadata[track['id']])
+        return tracks
 
     def local_entries(self, playlist):
         # Keep local references outside the Google grant. The caller holds self.lock.
@@ -365,8 +394,7 @@ class GoogleMusic:
                         entry = next((p for p in self.lists if p['id'] == value), None)
                         if not entry:
                             return 404, {'error': 'Playlist unavailable.'}
-                        tracks = list(self.rows(self.access, 'playlistItems', playlistId=value))
-                        add_durations(self.access, tracks)
+                        tracks = self.playlist_tracks(value)
                         tracks.extend(self.local_entries(value)[1])
                         return 200, dict(entry, sections=[dict(title='Songs', items=tracks)])
                     return 200, dict(connected=True, needsConsent=False, canEdit=bool(saved.get("can_edit")), playlists=self.lists)
