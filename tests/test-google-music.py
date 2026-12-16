@@ -114,7 +114,7 @@ class TestGoogle(unittest.TestCase):
         grant = dict(access_token='test-access', refresh_token='test-refresh', expires_in=3600, scope=SCOPE)
         post.return_value = response(grant)
         playlist = dict(id='PLabc', snippet=dict(title='Private', description='A playlist'))
-        track = dict(snippet=dict(title='Song', publishedAt='2026-01-01T00:00:00Z', videoOwnerChannelTitle='Artist', resourceId=dict(videoId='abcdefghijk')))
+        track = dict(id='occurrence', snippet=dict(title='Song', publishedAt='2026-01-01T00:00:00Z', videoOwnerChannelTitle='Artist', resourceId=dict(videoId='abcdefghijk')))
         get.side_effect = [response(dict(items=[], nextPageToken='two')), response(dict(items=[playlist])),
                            response(dict(items=[playlist])), response(dict(items=[track, track])),
                            response(dict(items=[dict(id='abcdefghijk', contentDetails=dict(duration='PT2M42S'),
@@ -136,6 +136,7 @@ class TestGoogle(unittest.TestCase):
         page = self.call('/music?kind=personal&id=PLabc', self.key)
         self.assertEqual(page['playlistDescription'], 'A playlist')
         tracks = page['sections'][0]['items']
+        self.assertEqual(tracks[0]['playlistEntryID'], 'occurrence')
         self.assertEqual(tracks[0]['addedAt'], 1767225600)
         self.assertEqual(tracks[0]['composers'], ['Frédéric Chopin'])
         self.assertEqual(tracks[0]['performers'], ['Lang Lang'])
@@ -180,6 +181,46 @@ class TestGoogle(unittest.TestCase):
         self.assertTrue(self.call(route, self.key, data=body)['added'])
         post.assert_called_once()
         self.assertEqual(post.call_args.kwargs['json']['snippet']['resourceId']['videoId'], body['video'])
+
+        playlist = dict(id='PLabc', snippet=dict(title='Renamed'))
+        get.return_value = response(dict(items=[playlist]))
+        library = self.call('/music?kind=library&id=refresh', self.key)
+        self.assertEqual(library['playlists'][0]['title'], 'Renamed')
+        remove = '/music?kind=remove'
+        target = dict(body, entry='entry2')
+        with patch('google_music.requests.delete') as delete:
+            self.call(remove, self.key, 400, body)
+            snippet = dict(playlistId='PLwrong', resourceId=dict(videoId=body['video']))
+            get.return_value = response(dict(items=[dict(id='entry2', snippet=snippet)]))
+            self.call(remove, self.key, 409, target)
+            delete.assert_not_called()
+            snippet['playlistId'] = 'PLabc'
+            get.return_value = response(dict(items=[dict(id='entry2', snippet=snippet)]))
+            delete.return_value = response({}, 204)
+            self.assertTrue(self.call(remove, self.key, data=target)['removed'])
+            self.assertEqual(delete.call_args.kwargs['params'], {'id':'entry2'})
+            delete.return_value = response({}, 403)
+            self.call(remove, self.key, 502, target)
+
+    def test_mixed(self):
+        google = server.GOOGLE_MUSIC
+        google.lists = [dict(id='PLabc', title='Mixed')]
+        google.refresh_at = google.reload_at = float('inf')
+        song = dict(id='0123456789', title='Local', suffix='flac', albumId='album')
+        body = dict(playlist='PLabc', video='local-' + song['id'])
+        with patch.object(google, 'read', return_value={'refresh_token':'mock'}), patch('local_music.call', return_value={'song':song}), patch('google_music.requests.delete') as delete, patch('google_music.requests.post') as post, patch.object(google, 'rows', return_value=[]):
+            for _ in range(2):
+                self.call('/music?kind=addLocal', self.key, data=body)
+            tracks = self.call('/music?kind=personal&id=PLabc', self.key)['sections'][0]['items']
+            self.assertEqual(len(tracks), 2)
+            self.assertEqual(self.connection().local_entries('PLabc')[1], tracks)
+            self.assertEqual(google.local_entries('PLother')[1], [])
+            body['entry'] = tracks[1]['playlistEntryID']
+            self.call('/music?kind=remove', self.key, data=body)
+            self.assertEqual(google.local_entries('PLabc')[1], tracks[:1])
+            self.call('/music?kind=remove', self.key, 409, body)
+            delete.assert_not_called()
+            post.assert_not_called()
 
 
 if __name__ == '__main__':

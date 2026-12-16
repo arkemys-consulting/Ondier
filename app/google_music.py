@@ -16,6 +16,7 @@ from Cryptodome.Cipher import AES
 import requests
 
 import music
+import local_music
 
 CALLBACK = '/auth/google/callback'
 SCOPE = 'https://www.googleapis.com/auth/youtube.readonly'
@@ -239,6 +240,8 @@ class GoogleMusic:
                 if result := music.item(row):
                     if resource == 'playlists' and snippet.get('description'):
                         result['playlistDescription'] = snippet['description']
+                    if resource == 'playlistItems' and item.get('id'):
+                        result['playlistEntryID'] = item['id']
                     if resource == 'playlistItems' and snippet.get('publishedAt'):
                         try:
                             result['addedAt'] = datetime.fromisoformat(snippet['publishedAt']).timestamp()
@@ -256,6 +259,70 @@ class GoogleMusic:
 
     def playlists(self, access):
         return list(self.rows(access, 'playlists', mine='true'))
+
+    def local_entries(self, playlist):
+        # Keep local references outside the Google grant. The caller holds self.lock.
+        path = self.path.parent / ('mix-' + sha256(playlist.encode()).hexdigest() + '.json')
+        return path, json.loads(path.read_text()) if path.exists() else []
+
+    def edit_entry(self, playlist, video, entry=None, *, remove=False):
+        if not isinstance(playlist, str) or not music.IDENTIFIER.fullmatch(playlist) or not isinstance(video, str):
+            return 400, {'error': 'Invalid playlist or track.'}
+        local = re.fullmatch(r'local-([a-zA-Z0-9_-]{6,160})', video)
+        if not local and not music.podcast_videos.VIDEO_ID.fullmatch(video):
+            return 400, {'error': 'Invalid track.'}
+        if remove and (not isinstance(entry, str) or not entry or len(entry) > 512):
+            return 400, {'error': 'Refresh the playlist before removing this track.'}
+        with self.lock:
+            status, state = self.native('library', '')
+            if status != 200:
+                return status, state
+            if not state.get('connected') or not any(p['id'] == playlist for p in self.lists):
+                return 404, {'error': 'Playlist unavailable.'}
+            if local:
+                try:
+                    path, rows = self.local_entries(playlist)
+                    if remove:
+                        kept = [r for r in rows if (r['playlistEntryID'], r['id']) != (entry, video)]
+                        if len(kept) != len(rows) - 1:
+                            return 409, {'error': 'Refresh the playlist.'}
+                        rows = kept
+                    else:
+                        song = local_music.call('getSong', id=local[1])['song']
+                        row = local_music.item(song)
+                        if row['id'] != video:
+                            raise LookupError
+                        row.update(addedAt=time.time(), playlistEntryID=secrets.token_urlsafe(24))
+                        rows.append(row)
+                    with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as f:
+                        f.write(json.dumps(rows).encode())
+                        f.close()
+                        Path(f.name).replace(path)
+                    return 200, {('removed' if remove else 'added'): True}
+                except (OSError, ValueError, LookupError, TypeError):
+                    return 502, {'error': 'Could not update local playlist tracks.'}
+            if not remove:
+                return 400, {'error': 'Expected a local track.'}
+            if not state.get('canEdit'):
+                return 409, {'error': 'Allow playlist editing in Ondier first.'}
+            url = 'https://www.googleapis.com/youtube/v3/playlistItems'
+            headers = {'Authorization': 'Bearer ' + self.access}
+            try:
+                # Validate the exact occurrence, even if a video is present twice.
+                check = requests.get(url, params={'part': 'snippet', 'id': entry},
+                                     headers=headers, timeout=10, allow_redirects=False)
+                check.raise_for_status()
+                items = check.json()['items']
+                if (len(items) != 1 or items[0]['id'] != entry or
+                        items[0]['snippet']['playlistId'] != playlist or
+                        items[0]['snippet']['resourceId']['videoId'] != video):
+                    return 409, {'error': 'Playlist changed. Refresh before removing this track.'}
+                result = requests.delete(url, params={'id': entry}, headers=headers, timeout=12, allow_redirects=False)
+                if result.status_code == 204:
+                    return 200, {'removed': True}
+            except (requests.RequestException, ValueError, LookupError, TypeError):
+                pass
+            return 502, {'error': 'YouTube did not confirm removal. Refresh the playlist.'}
 
     def add_track(self, playlist, video):
         if not (isinstance(playlist, str) and music.IDENTIFIER.fullmatch(playlist)
@@ -291,7 +358,7 @@ class GoogleMusic:
                         self.cache_token(answer)
                         if answer.get('refresh_token'):
                             self.save(dict(saved, refresh_token=answer['refresh_token']))
-                    if time.monotonic() >= self.reload_at:
+                    if (kind == 'library' and value == 'refresh') or time.monotonic() >= self.reload_at:
                         self.lists = self.playlists(self.access)
                         self.reload_at = time.monotonic() + 60
                     if kind == 'personal':
@@ -300,6 +367,7 @@ class GoogleMusic:
                             return 404, {'error': 'Playlist unavailable.'}
                         tracks = list(self.rows(self.access, 'playlistItems', playlistId=value))
                         add_durations(self.access, tracks)
+                        tracks.extend(self.local_entries(value)[1])
                         return 200, dict(entry, sections=[dict(title='Songs', items=tracks)])
                     return 200, dict(connected=True, needsConsent=False, canEdit=bool(saved.get("can_edit")), playlists=self.lists)
             except ConsentRequired:
