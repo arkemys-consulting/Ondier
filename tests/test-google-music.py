@@ -113,8 +113,8 @@ class TestGoogle(unittest.TestCase):
     def test_automatic_reuse_after_restart_and_disconnect(self, post, get):
         grant = dict(access_token='test-access', refresh_token='test-refresh', expires_in=3600, scope=SCOPE)
         post.return_value = response(grant)
-        playlist = dict(id='PLabc', snippet=dict(title='Private'))
-        track = dict(snippet=dict(title='Song', videoOwnerChannelTitle='Artist', resourceId=dict(videoId='abcdefghijk')))
+        playlist = dict(id='PLabc', snippet=dict(title='Private', description='A playlist'))
+        track = dict(snippet=dict(title='Song', publishedAt='2026-01-01T00:00:00Z', videoOwnerChannelTitle='Artist', resourceId=dict(videoId='abcdefghijk')))
         get.side_effect = [response(dict(items=[], nextPageToken='two')), response(dict(items=[playlist])),
                            response(dict(items=[playlist])), response(dict(items=[track, track])),
                            response(dict(items=[dict(id='abcdefghijk', contentDetails=dict(duration='PT2M42S'))]))]
@@ -132,7 +132,10 @@ class TestGoogle(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs['data']['grant_type'], 'refresh_token')
         self.assertNotIn('test-', json.dumps([library, self.call(path, self.cookie)]))
         self.call('/music?kind=personal&id=other', self.key, 404)
-        tracks = self.call('/music?kind=personal&id=PLabc', self.key)['sections'][0]['items']
+        page = self.call('/music?kind=personal&id=PLabc', self.key)
+        self.assertEqual(page['playlistDescription'], 'A playlist')
+        tracks = page['sections'][0]['items']
+        self.assertEqual(tracks[0]['addedAt'], 1767225600)
         self.assertEqual([x['duration'] for x in tracks], ['2:42', '2:42'])
         self.call('/music?kind=add', self.key, 409, dict(video='abcdefghijk', playlist='PLabc'))
         self.assertEqual([x['id'] for x in tracks], ['abcdefghijk'] * 2)
@@ -159,7 +162,7 @@ class TestGoogle(unittest.TestCase):
         params = parse_qs(urlsplit(url).query)
         self.assertEqual(params['scope'], [EDIT_SCOPE])
         post.return_value = response(dict(access_token='access', refresh_token='refresh', expires_in=3600, scope=EDIT_SCOPE))
-        get.return_value = response(dict(items=[dict(id='PLabc', snippet=dict(title='Private'))]))
+        get.return_value = response(dict(items=[dict(id='PLabc', snippet=dict(title='Private', description='A playlist'))]))
         self.call(path+'/finish', self.cookie, data=dict(code='test', state=params['state'][0]))
         self.assertTrue(self.call('/music?kind=library', self.key)['canEdit'])
         post.reset_mock()

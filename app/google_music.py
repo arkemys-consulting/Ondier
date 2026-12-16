@@ -1,6 +1,7 @@
 """Google authorization with optional playlist editing for the Ondier owner and their native clients."""
 from base64 import urlsafe_b64encode
 from hashlib import sha256
+from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urlencode
@@ -205,6 +206,13 @@ class GoogleMusic:
                         continue  # Unavailable or deleted video.
                     row['videoId'] = snippet['resourceId']['videoId']
                 if result := music.item(row):
+                    if resource == 'playlists' and snippet.get('description'):
+                        result['playlistDescription'] = snippet['description']
+                    if resource == 'playlistItems' and snippet.get('publishedAt'):
+                        try:
+                            result['addedAt'] = datetime.fromisoformat(snippet['publishedAt']).timestamp()
+                        except (ValueError, TypeError):
+                            pass
                     channel = snippet.get('videoOwnerChannelId')
                     if resource == 'playlistItems' and channel and music.IDENTIFIER.fullmatch(channel):
                         result['artistID'] = channel

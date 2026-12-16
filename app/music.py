@@ -137,7 +137,10 @@ def catalogue(client, kind, value):
             result = client.get_playlist(value, limit=1000)
         title, subtitle, image = result.get("title") or "", byline(result), artwork(result)
         sections = [shelf("Songs", result["tracks"])]
-    return dict(title=title, subtitle=subtitle, image=image, sections=[s for s in sections if s["items"]])
+    page = dict(title=title, subtitle=subtitle, image=image, sections=[s for s in sections if s["items"]])
+    if kind == "playlist" and isinstance(result.get("description"), str):
+        page["playlistDescription"] = result["description"]
+    return page
 
 
 def endpoint(query):
