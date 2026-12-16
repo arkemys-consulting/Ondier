@@ -53,7 +53,7 @@ class CatalogueSession(Session):
 
 
 def artwork(row):
-    for image in reversed(row.get("thumbnails") or []):
+    for image in reversed(row.get("thumbnails") or row.get("thumbnail") or []):
         url = image.get("url") or ""
         parts = urlsplit(url)
         if parts.scheme == "https" and parts.netloc.endswith((".ytimg.com", ".googleusercontent.com", ".ggpht.com")):
@@ -117,7 +117,13 @@ def catalogue(client, kind, value):
                     for key, label in (("song", "Songs"), ("video", "Videos"), ("album", "Albums"),
                                        ("artist", "Artists"), ("playlist", "Playlists"))]
     elif kind == "artist":
-        artist = client.get_artist(value)
+        try:
+            artist = client.get_artist(value)
+        except KeyError:
+            # Uploaders without a YouTube Music artist profile have a user page.
+            if not value.startswith("UC"):
+                raise
+            artist = client.get_user(value)
         title, image = artist["name"], artwork(artist)
         for key in ("songs", "albums", "singles", "videos", "related"):
             group = artist.get(key) or {}

@@ -60,6 +60,15 @@ class MusicTests(unittest.TestCase):
             reply.headers = {"Content-Type": "text/html"}
             self.assertEqual(music.cover(url)[0], 502)
 
+    def test_uploader_without_artist_profile(self):
+        client = Mock()
+        client.get_artist.side_effect = KeyError("artist")
+        client.get_user.return_value = dict(name="Channel", videos=dict(results=[
+            dict(title="Concert", videoId="abcdefghijk", thumbnail=[dict(url="https://i.ytimg.com/test")])]))
+        page = music.catalogue(client, "artist", "UCChannel")
+        self.assertEqual(page["title"], "Channel")
+        self.assertEqual(page["sections"][0]["items"][0]["image"], "https://i.ytimg.com/test")
+
     def test_radio_metadata(self):
         track = music.item(dict(videoId="abcdefghijk", title="Track", length="3:15",
                                 artists=[dict(id="UCArtist", name="Artist")], album=dict(id="MPREalbum", name="Album")))
