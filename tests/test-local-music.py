@@ -33,6 +33,28 @@ class LocalMusic(unittest.TestCase):
             self.assertIsNone(music.album_source('other'))
             self.assertIsNone(music.album_source('absent'))
 
+    def test_dff_stream_and_cached_ranges(self):
+        song = dict(id='123', size=12, title='Track', albumId='456', suffix='DFF', samplingRate=2822400)
+        self.assertEqual(music.item(song)['localExtension'], 'flac')
+        handler = Mock(wfile=BytesIO(), headers={'Range': 'bytes=0-3'})
+        with TemporaryDirectory() as folder, patch.object(music, 'CACHE', Path(folder)), \
+                patch.object(music, 'call', return_value={'song': song}), patch.object(music, 'conversion') as lock:
+            key = music.hashlib.sha256(str(('123', 12, None)).encode()).hexdigest()
+            (Path(folder) / (key + '.flac')).write_bytes(b'fLaCdata')
+            music.serve(handler, 'localStream', 'local-123')
+            self.assertEqual(handler.wfile.getvalue(), b'fLaC')
+            lock.__enter__.assert_not_called()
+
+    def test_pcm_budget(self):
+        with TemporaryDirectory() as folder, patch.object(music, 'CACHE', Path(folder)), patch.object(music, 'PCM_BUDGET', 40):
+            paths = [Path(folder) / ('%064x.flac' % i) for i in range(41)]
+            for i, path in enumerate(paths):
+                path.write_bytes(b'a')
+                music.os.utime(path, (i, i))
+            music.prune_pcm(paths[-1])
+            self.assertFalse(paths[0].exists())
+            self.assertTrue(all(path.exists() for path in paths[1:]))
+
     def test_metadata(self):
         song = dict(id='123', title='Track', artist='Artist', albumId='456',
                     duration=125, discNumber=2, track=1, suffix='flac', samplingRate=192000, bitDepth=24)

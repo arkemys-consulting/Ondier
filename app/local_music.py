@@ -12,6 +12,8 @@ import requests
 
 KEY = Path('/run/ondier/navidrome')
 CACHE = Path(os.getenv('ONDIER_DATA', '/data')) / 'music-pcm'
+DSD = frozenset(('dsf', 'dff'))
+PCM_BUDGET = 9 * 1024**3
 conversion = threading.Lock()
 
 
@@ -43,7 +45,7 @@ def item(row, album=False):
     seconds = int(row.get('duration') or 0)
     suffix = row['suffix'].lower()
     details = [suffix.upper()]
-    if suffix == 'dsf':
+    if suffix in DSD:
         details += ['DSD' + str(row['samplingRate'] // 44100), '→ PCM 24-bit / 88.2 kHz']
     else:
         if row.get('bitDepth'):
@@ -53,7 +55,7 @@ def item(row, album=False):
         if suffix == 'mp3':
             details.append(str(row.get('bitRate', 0)) + ' kbps')
     result.update(duration=f'{seconds//60}:{seconds%60:02}', localSeconds=seconds,
-                  localFormat=' · '.join(details), localExtension='flac' if suffix == 'dsf' else suffix,
+                  localFormat=' · '.join(details), localExtension='flac' if suffix in DSD else suffix,
                   discNumber=row.get('discNumber'), trackNumber=row.get('track'),
                   albumID='local-' + row['albumId'], albumTitle=row.get('album'))
     return result
@@ -90,17 +92,42 @@ def page(identifier=None):
     return dict(title='Local', subtitle='', image=None, sections=[dict(title='Albums', items=items)])
 
 
+def cached(path):
+    # Never create an empty cache entry if eviction races a hit.
+    try:
+        os.utime(path, None)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def prune_pcm(current):
+    files = []
+    for path in CACHE.glob('*.flac'):
+        if path != current and re.fullmatch('[a-f0-9]{64}', path.stem):
+            stat = path.stat()
+            files.append((stat.st_mtime_ns, path, stat.st_size))
+    used = current.stat().st_size
+    for _, path, size in sorted(files, reverse=True):
+        if used + size > PCM_BUDGET:
+            path.unlink(missing_ok=True)
+        else:
+            used += size
+
+
 def pcm(song):
-    # AVFoundation needs PCM. Keep DSF untouched and publish only complete conversions.
+    # AVFoundation needs PCM. Keep DSD originals untouched and publish only complete conversions.
     key = hashlib.sha256(str((song['id'], song['size'], song.get('created'))).encode()).hexdigest()
     CACHE.mkdir(exist_ok=True)
     target = CACHE / (key + '.flac')
+    # A cached range must not queue behind another track's ffmpeg job.
+    if cached(target):
+        return target
     with conversion:
-        if target.exists():
-            target.touch()
+        if cached(target):
             return target
         with tempfile.TemporaryDirectory(dir=CACHE) as folder:
-            source = Path(folder) / 'source.dsf'
+            source = Path(folder) / ('source.' + song['suffix'].lower())
             dest = Path(folder) / 'track.flac'
             with request('stream', id=song['id'], format='raw') as response, source.open('wb') as output:
                 response.raise_for_status()
@@ -113,8 +140,7 @@ def pcm(song):
                             '-sample_fmt', 's32', '-c:a', 'flac', '-compression_level', '2', str(dest)],
                            check=True, timeout=180)
             dest.replace(target)
-        for old in sorted(CACHE.glob('*.flac'), key=lambda p: p.stat().st_mtime, reverse=True)[32:]:
-            old.unlink(missing_ok=True)
+        prune_pcm(target)
         return target
 
 
@@ -169,7 +195,7 @@ def serve(handler, kind, identifier):
     if value and not re.fullmatch(r'bytes=(?:[0-9]{1,18}-[0-9]{0,18}|-[0-9]{1,18})', value):
         return handler.reply(416, {'error': 'Invalid range'})
     song = call('getSong', id=key)['song']
-    if song['suffix'].lower() == 'dsf':
+    if song['suffix'].lower() in DSD:
         try:
             path = pcm(song)
         except subprocess.SubprocessError:
