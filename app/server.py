@@ -33,7 +33,7 @@ import music
 import google_music
 
 WEB = Path(__file__).parent / 'web'
-VERSION = '1.2.13'
+VERSION = '1.2.14'
 EDITORIAL = Path(__file__).parent / 'editorial'
 ORIGIN = os.environ['ONDIER_ORIGIN'].rstrip('/')
 OWNER = os.environ.get('ONDIER_OWNER', '').casefold()
