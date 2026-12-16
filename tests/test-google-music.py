@@ -32,6 +32,10 @@ class TestGoogle(unittest.TestCase):
         accounts = Accounts(directory.name)
         self.enterContext(patch.object(server, 'ACCOUNTS', accounts))
         self.enterContext(patch.object(server, 'GOOGLE_MUSIC', self.connection()))
+        self.client_file = server.GOOGLE_MUSIC.client_file
+        self.client = dict(client_id='abc.apps.googleusercontent.com', client_secret='test-secret',
+                           redirect_uris=[server.GOOGLE_MUSIC.redirect])
+        self.client_file.write_text(json.dumps({'web':self.client}))
         _, session = accounts.create('owner', secrets.token_urlsafe(22))
         self.cookie = {'Cookie': f'{server.ACCOUNT_COOKIE}={session}', 'Origin': server.ORIGIN}
         self.key = {'Authorization': 'Bearer ' + accounts.new_key('Roan', 0)['key']}
@@ -55,15 +59,42 @@ class TestGoogle(unittest.TestCase):
             return json.loads(body) if 'application/json' in r.getheader('Content-Type') else body
 
     def start(self):
-        result = self.call('/api/account/music/start', self.cookie, data={
-            'client': dict(client_id='abc.apps.googleusercontent.com', client_secret='test-secret')})
+        result = self.call('/api/account/music/start', self.cookie, data={})
         url = urlsplit(result['url'])
         params = parse_qs(url.query)
         self.assertEqual(url.hostname, 'accounts.google.com')
         self.assertEqual(params['scope'], [SCOPE])
+        self.assertEqual(params['client_id'], [self.client['client_id']])
+        self.assertEqual(params['redirect_uri'], [server.GOOGLE_MUSIC.redirect])
+        self.assertIn('select_account', params['prompt'][0].split())
         self.assertEqual(params['code_challenge_method'], ['S256'])
         self.assertNotIn('test-secret', result['url'])
         return dict(state=params['state'][0], code='test-code')
+
+    def test_browser_never_supplies_application_credentials(self):
+        path = '/api/account/music'
+        self.assertEqual(self.call(path, self.cookie), dict(configured=True, connected=False))
+        self.call(path+'/start', self.cookie, 400, {'client':self.client})
+        self.client_file.unlink()
+        self.assertEqual(self.call(path, self.cookie), dict(configured=False, connected=False))
+        self.call(path+'/start', self.cookie, 503, {})
+        for content in ('invalid', '{}', '{"web":null}', json.dumps({'web':dict(self.client,redirect_uris=['https://other.test'])})):
+            self.client_file.write_text(content)
+            self.call(path+'/start', self.cookie, 503, {})
+        self.assertFalse(server.GOOGLE_MUSIC.pending)
+        self.client_file.write_text(json.dumps({'web':self.client}))
+        self.start()
+
+    def test_legacy_client_survives_disconnect(self):
+        self.client_file.unlink()
+        server.GOOGLE_MUSIC.save(dict(self.client, refresh_token='existing-grant'))
+        path = '/api/account/music'
+        self.assertEqual(self.call(path, self.cookie), dict(configured=True, connected=True))
+        self.call(path, self.cookie, method='DELETE')
+        self.assertEqual(self.call(path, self.cookie), dict(configured=True, connected=False))
+        self.assertNotIn('refresh_token', server.GOOGLE_MUSIC.read())
+        self.assertFalse(self.call('/music?kind=library', self.key)['needsConsent'])
+        self.start()
 
     def test_owner_only_and_state_binding(self):
         self.call('/music?kind=library', status=401)
@@ -110,6 +141,8 @@ class TestGoogle(unittest.TestCase):
         self.assertTrue(self.call('/music?kind=library', self.key)['needsConsent'])
         self.call(path, self.cookie, method='DELETE')
         self.assertFalse(storage.exists())
+        self.assertEqual(self.call(path, self.cookie), dict(configured=True, connected=False))
+        self.start()
         self.assertEqual(self.call('/music?kind=library', self.key)['playlists'], [])
 
 

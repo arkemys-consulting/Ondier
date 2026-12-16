@@ -1010,45 +1010,32 @@ async function googleMusic(callback) {
     const state = await api(path);
     if (!signedIn || !message.isConnected) return;
     const form = node('form','','account-form');
-    const file = node('input');
-    file.type = 'file';
-    file.accept = '.json,application/json';
-    const submit = node('button', state.connected ? 'Change Google Account' : 'Connect Google', 'add');
-    if (!state.configured) {
-      const setup = node('p','Enable YouTube Data API v3 and create a Web application client in ');
-      setup.append(anchor('Google Cloud', 'https://console.cloud.google.com/auth/clients'), '.');
-      setup.querySelector('a').target = '_blank';
-      const url = node('input');
-      url.readOnly = true;
-      url.value = state.redirectURI;
-      url.onclick = () => url.select();
-      file.required = true;
-      form.append(setup, field('Authorized redirect URI', url), field('OAuth client JSON', file));
+    if (state.connected) {
+      form.append(node('p', 'Google connected · Playlists available in Roan'));
     }
-    form.append(node('p', state.connected ? 'Google connected · Playlists available in Roan' :
-      'Roan reads your YouTube playlists through Ondier.'), submit);
-    form.onsubmit = async event => {
-      event.preventDefault();
-      submit.disabled = true;
-      message.textContent = '';
-      try {
-        const payload = {};
-        if (file.files.length) {
-          const selected = file.files[0];
-          if (selected.size > 65536) throw Error('Select the Google web client JSON file.');
-          let web;
-          try { web = JSON.parse(await selected.text()).web; } catch {}
-          if (!web?.client_id || !web.client_secret) throw Error('Select a Web application OAuth client JSON file.');
-          if (!web.redirect_uris?.includes(state.redirectURI)) throw Error('Register the redirect URI above and download the updated JSON.');
-          payload.client = {client_id:web.client_id, client_secret:web.client_secret};
-        }
-        const {url} = await api(path + '/start', payload);
-        if (signedIn && form.isConnected) location.assign(url);
-      } catch (error) { message.textContent = error.message; submit.disabled = false; }
-    };
     if (state.configured) {
-      form.append(button(state.connected ? 'Disconnect Google' : 'Remove OAuth Client', async () => {
-        if (!confirm('Remove the Google connection and OAuth client from Ondier for all devices?')) return;
+      if (!state.connected) form.append(node('p', 'Allow Ondier to read your YouTube playlists for Roan.'));
+      const submit = node('button', state.connected ? 'Change Google Account' : 'Continue with Google', 'add');
+      form.append(submit);
+      form.onsubmit = async event => {
+        event.preventDefault();
+        submit.disabled = true;
+        message.textContent = '';
+        try {
+          const {url} = await api(path + '/start', {});
+          if (signedIn && form.isConnected) location.assign(url);
+        } catch (error) { message.textContent = error.message; submit.disabled = false; }
+      };
+    } else if (!state.connected) {
+      const library = anchor('Open YouTube Music', 'https://music.youtube.com/library/playlists');
+      library.target = '_blank';
+      library.rel = 'noopener noreferrer';
+      form.append(node('p', 'Google sign-in is not configured on this server.'),
+        node('p', 'To open a shared playlist, paste its link in Roan → Music → Search.'), library);
+    }
+    if (state.connected) {
+      form.append(button('Disconnect Google', async () => {
+        if (!confirm('Disconnect Google from Ondier on all devices?')) return;
         try { await api(path, undefined, 'DELETE'); await googleMusic(); }
         catch (error) { message.textContent = error.message; }
       },'danger'));

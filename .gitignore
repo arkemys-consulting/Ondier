@@ -11,3 +11,5 @@ __pycache__/
 *.db*
 *.zip
 *.tar.gz
+**/google-music-client.json
+**/client_secret*.json

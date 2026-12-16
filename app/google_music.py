@@ -28,6 +28,7 @@ class GoogleMusic:
     def __init__(self, origin, root, key):
         self.redirect = origin + CALLBACK
         self.path = root / 'google-music.enc'
+        self.client_file = root / 'google-music-client.json'
         self.key = hmac.digest(key.encode(), b'ondier/google-music/v1', 'sha256')
         self.lock = threading.RLock()
         self.pending = {}
@@ -55,24 +56,36 @@ class GoogleMusic:
             f.close()
             Path(f.name).replace(self.path)
 
-    def start(self, session, body, saved):
-        client = body.get('client', saved)
-        if not isinstance(client, dict):
-            raise ValueError
+    def application(self, saved):
+        # The operator provisions one web client. Existing installations can
+        # also reuse their encrypted client without reauthorizing the user.
+        if self.client_file.exists():
+            try:
+                client = json.loads(self.client_file.read_bytes())['web']
+                uris = client.get('redirect_uris')
+                if not isinstance(uris, list) or self.redirect not in uris:
+                    return None
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return None
+        else:
+            client = saved
         cid, secret = client.get('client_id'), client.get('client_secret')
-        if not (isinstance(cid, str) and re.fullmatch(r'[\w-]{1,250}\.apps\.googleusercontent\.com', cid)
-                and isinstance(secret, str) and 1 <= len(secret) <= 512):
-            raise ValueError
+        if not (isinstance(cid, str) and re.fullmatch(r'[a-zA-Z0-9_-]{1,250}\.apps\.googleusercontent\.com', cid)
+                and isinstance(secret, str) and 1 <= len(secret.strip()) <= 512):
+            return None
+        return dict(client_id=cid, client_secret=secret)
+
+    def start(self, session, client):
         verifier, state = secrets.token_urlsafe(48), secrets.token_urlsafe(32)
         challenge = urlsafe_b64encode(sha256(verifier.encode()).digest()).decode().rstrip('=')
         # One pending grant per signed-in session. Never overwrite a working grant on cancellation.
         now = time.monotonic()
         self.pending = {k: v for k, v in self.pending.items() if v[0] > now}
-        self.pending[session] = (now + 600, state, verifier, dict(client_id=cid, client_secret=secret))
+        self.pending[session] = (now + 600, state, verifier, client)
         return {'url': 'https://accounts.google.com/o/oauth2/v2/auth?' + urlencode(dict(
-            client_id=cid, redirect_uri=self.redirect, response_type='code', scope=SCOPE,
+            client_id=client['client_id'], redirect_uri=self.redirect, response_type='code', scope=SCOPE,
             state=state, code_challenge=challenge, code_challenge_method='S256',
-            access_type='offline', prompt='consent'))}
+            access_type='offline', prompt='select_account consent'))}
 
     def token(self, client, **params):
         response = requests.post('https://oauth2.googleapis.com/token', data={
@@ -113,23 +126,30 @@ class GoogleMusic:
             try:
                 saved = self.read()
                 if method == 'GET' and not action:
-                    return 200, dict(configured=bool(saved), connected=bool(saved.get('refresh_token')),
-                                     redirectURI=self.redirect)
+                    return 200, dict(configured=bool(self.application(saved)), connected=bool(saved.get('refresh_token')))
                 if method == 'DELETE' and not action:
-                    self.path.unlink(missing_ok=True)
+                    if saved and not self.client_file.exists():
+                        self.save(dict(client_id=saved['client_id'], client_secret=saved['client_secret'], disconnected=True))
+                    else:
+                        self.path.unlink(missing_ok=True)
                     self.reset()
                     return 200, {'connected': False}
                 if method == 'POST' and isinstance(body, dict):
                     identity = sha256(session.encode()).digest()
                     if action == '/start':
-                        return 200, self.start(identity, body, saved)
+                        if body:
+                            return 400, {'error': 'Reload Ondier and try again.'}
+                        client = self.application(saved)
+                        if not client:
+                            return 503, {'error': 'Google sign-in is not configured on this server.'}
+                        return 200, self.start(identity, client)
                     if action == '/finish':
                         return self.finish(identity, body)
                 return 400, {'error': 'Invalid Google connection request.'}
             except ConsentRequired:
                 return 400, {'error': 'Google authorization expired. Please reconnect.'}
             except Exception:
-                return 502, {'error': 'Check the Google web client, redirect URI and YouTube Data API access.'}
+                return 502, {'error': 'Could not connect to Google. Try again later.'}
 
     @staticmethod
     def rows(access, resource, **params):
@@ -194,4 +214,4 @@ class GoogleMusic:
                 return 502, {'error': 'Google playlists are temporarily unavailable.'}
             if kind == 'personal':
                 return 409, {'error': 'Connect Google in Ondier.'}
-            return 200, dict(connected=False, needsConsent=bool(saved), playlists=[])
+            return 200, dict(connected=False, needsConsent=bool(saved) and not saved.get('disconnected', False), playlists=[])

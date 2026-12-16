@@ -26,6 +26,12 @@ RSS subscriptions and Apple Podcasts search work without a YouTube API key. To e
 
 Open a show, then **Show Settings → Video Matching** to choose a YouTube channel or France.tv catalogue, provider order, and matching rules. Use **Edit Video Match** in an episode’s options for a manual override. Playback availability depends on the publisher and the viewer’s region.
 
+## YouTube Music in Roan
+
+The server operator configures a Google OAuth web client once per installation. Enable YouTube Data API v3 for the application, allow the intended Google accounts, and register `<ONDIER_ORIGIN>/auth/google/callback` as an exact authorized redirect URI. Use the same HTTPS origin to open Ondier. Store the downloaded web client file privately as `data/google-music-client.json`, readable only by the server owner. Keep it out of source control. Ondier checks the file when the dialog opens.
+
+In **Settings → YouTube Music**, choose **Continue with Google**, select a Google account and approve read-only YouTube access. Roan uses the existing Ondier API key. The server stores the grant encrypted in `data/google-music.enc`. **Disconnect Google** removes the account link for every device and leaves the application configured.
+
 ## Podcast sync devices
 
 In **Settings → Sync Setup**, create a named app password for each gPodder reader. For Nextcloud gPodder Sync, start the connection in the reader and name the device when you approve it in Ondier. To disconnect one reader, select **Revoke** next to its name. The other readers keep their access.

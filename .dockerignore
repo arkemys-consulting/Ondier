@@ -12,3 +12,5 @@ __pycache__
 
 .production
 compose.production.yaml
+**/google-music-client.json
+**/client_secret*.json
