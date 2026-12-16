@@ -32,7 +32,7 @@ import video_matching
 import music
 
 WEB = Path(__file__).parent / 'web'
-VERSION = '1.2.6'
+VERSION = '1.2.7'
 EDITORIAL = Path(__file__).parent / 'editorial'
 ORIGIN = os.environ['ONDIER_ORIGIN'].rstrip('/')
 OWNER = os.environ.get('ONDIER_OWNER', '').casefold()
@@ -637,6 +637,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != 'GET':
             raise LookupError
         if path == '/music':
+            if query.get('kind') == 'artwork':
+                return self.send_body(*music.cover(query.get('id', '')))
             return self.reply(*music.endpoint(query))
         if path == '/podcasts/episode-search':
             return self.reply(200, pages(current(), query, native=True))

@@ -32,6 +32,26 @@ class MusicTests(unittest.TestCase):
             with self.assertRaises(music.RequestException):
                 music.CatalogueSession().send(Mock(url=url))
 
+    def test_artwork_is_restricted(self):
+        for url in ("http://i.ytimg.com/image", "https://i.ytimg.com@localhost/test", "https://localhost/",
+                    "https://i.ytimg.com.example.org/test", "https://i.ytimg.com:443/"):
+            self.assertEqual(music.cover(url)[0], 400)
+        url = "https://yt3.googleusercontent.com/cover"
+        with patch.object(music.Session, "get") as get:
+            reply = get.return_value.__enter__.return_value
+            reply.status_code = 200
+            reply.headers = {"Content-Type": "image/jpeg"}
+            reply.iter_content.return_value = [b"abc", b"def"]
+            self.assertEqual(music.cover(url), (200, b"abcdef", "image/jpeg"))
+            self.assertFalse(get.call_args.kwargs["allow_redirects"])
+            with patch.object(music, "IMAGE_LIMIT", 4):
+                self.assertEqual(music.cover(url)[0], 502)
+            reply.status_code = 302
+            self.assertEqual(music.cover(url)[0], 502)
+            reply.status_code = 200
+            reply.headers = {"Content-Type": "text/html"}
+            self.assertEqual(music.cover(url)[0], 502)
+
     def test_invalid_queries(self):
         for kind, value in (("search", " "), ("album", "../path"), ("stream", "https://example.org"), ("no", "ok")):
             self.assertEqual(music.endpoint(dict(kind=kind, id=value))[0], 400)

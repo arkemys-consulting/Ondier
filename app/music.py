@@ -11,6 +11,34 @@ import podcast_videos
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{2,160}")
 SLOTS = threading.BoundedSemaphore(4)
+IMAGE_SLOTS = threading.BoundedSemaphore(8)
+IMAGE_LIMIT = 4_000_000
+IMAGE_HOST = re.compile(r"(?:i[0-9]?\.ytimg\.com|(?:lh[0-9]+|yt[0-9]+)\.(?:googleusercontent\.com|ggpht\.com))")
+
+
+def cover(url):
+    # The native client can reach Ondier even when the image CDNs are unreachable.
+    parts = urlsplit(url)
+    if len(url) > 4096 or parts.scheme != "https" or not IMAGE_HOST.fullmatch(parts.netloc):
+        return 400, b"", "text/plain"
+    if not IMAGE_SLOTS.acquire(timeout=4):
+        return 503, b"", "text/plain"
+    try:
+        with Session() as session, session.get(url, timeout=(3, 5), allow_redirects=False, stream=True) as response:
+            mime = response.headers.get("Content-Type", "").partition(";")[0]
+            if response.status_code == 200 and mime in ("image/jpeg", "image/png", "image/webp", "image/avif"):
+                body = bytearray()
+                for chunk in response.iter_content(65536):
+                    body.extend(chunk)
+                    if len(body) > IMAGE_LIMIT:
+                        break
+                if 0 < len(body) <= IMAGE_LIMIT:
+                    return 200, body, mime
+    except RequestException:
+        pass
+    finally:
+        IMAGE_SLOTS.release()
+    return 502, b"", "text/plain"
 
 
 class CatalogueSession(Session):
