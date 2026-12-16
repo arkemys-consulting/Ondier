@@ -29,9 +29,10 @@ import podcast_streams
 import podcast_videos
 import podcast_youtube_audio as youtube
 import video_matching
+import music
 
 WEB = Path(__file__).parent / 'web'
-VERSION = '1.2.5'
+VERSION = '1.2.6'
 EDITORIAL = Path(__file__).parent / 'editorial'
 ORIGIN = os.environ['ONDIER_ORIGIN'].rstrip('/')
 OWNER = os.environ.get('ONDIER_OWNER', '').casefold()
@@ -587,7 +588,7 @@ class Handler(BaseHTTPRequestHandler):
                 account = self.api_account()
                 return self.reply(200, {'service': 'Ondier', **account}) if account else self.reply(
                     401, {'error': 'A valid Ondier API key is required.'})
-            if path.startswith('/podcasts/') or path in ('/documentaries/feed-preview', '/documentaries/video-stream',
+            if path.startswith('/podcasts/') or path in ('/music', '/documentaries/feed-preview', '/documentaries/video-stream',
                                                         '/trailers/video-stream'):
                 if not (self.bridge() or self.api_account()):
                     return self.reply(401, {'error':'An access token is required.'})
@@ -635,6 +636,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(*podcasts.endpoint(path.rsplit('/', 1)[-1], self.read_json() if self.command == 'PUT' else None))
         if self.command != 'GET':
             raise LookupError
+        if path == '/music':
+            return self.reply(*music.endpoint(query))
         if path == '/podcasts/episode-search':
             return self.reply(200, pages(current(), query, native=True))
         if path == '/podcasts/feed':

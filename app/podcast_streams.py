@@ -75,6 +75,7 @@ class Stream:
     lock: threading.Lock = field(default_factory=threading.Lock)
     master: bytes = b""
     audio_video_id: str = ""
+    audio_channel: str = ""
     video_id: str = ""
     desktop_master: bytes = b""
 
@@ -399,11 +400,23 @@ def audio_response(stream, hls):
     return 200, {"path": f"{PREFIX}{stream.token}/{resource}", "duration": stream.duration}
 
 
+def open_music_stream(video_id):
+    return _open_audio(video_id, None, True)
+
+
 def open_audio_stream(video_id, channel, hls=False):
+    if not channel:
+        return 400, {"error": "Invalid channel."}
+    return _open_audio(video_id, channel, hls)
+
+
+def _open_audio(video_id, channel, hls):
+    if not podcast_videos.VIDEO_ID.fullmatch(video_id):
+        return 400, {"error": "Invalid YouTube ID."}
     now = time.time()
     with LOCK:
         cached = next((stream for stream in SESSIONS.values()
-                       if stream.audio_video_id == video_id and stream.expires > now + 300), None)
+                       if stream.audio_video_id == video_id and stream.audio_channel == channel and stream.expires > now + 300), None)
     if cached:
         return audio_response(cached, hls)
     if not SLOTS.acquire(blocking=False):
@@ -411,7 +424,7 @@ def open_audio_stream(video_id, channel, hls=False):
     try:
         info = video_info("https://www.youtube.com/watch?v=" + video_id, audio_only=True)
         duration = float(info.get("duration") or 0)
-        if info.get("id") != video_id or info.get("channel_id") != channel or not 0 < duration < math.inf:
+        if info.get("id") != video_id or (channel and info.get("channel_id") != channel) or not 0 < duration < math.inf:
             raise ValueError("Invalid audio source")
         formats = [f for f in info.get("formats", [])
                    if f.get("protocol") == "https" and f.get("ext") == "m4a"
@@ -435,7 +448,7 @@ def open_audio_stream(video_id, channel, hls=False):
             deadline = min(now + 5 * 3600, int(expires) - 60) if expires.isdigit() else now + 3600
             if deadline <= now:
                 continue
-            stream = Stream(secrets.token_hex(24), deadline, agent, duration, audio_video_id=video_id)
+            stream = Stream(secrets.token_hex(24), deadline, agent, duration, audio_video_id=video_id, audio_channel=channel)
             size = int(length[2])
             path = stream.add("m4a", (url, size))
             stream.master = audio_playlist(header, size, path)
@@ -447,6 +460,8 @@ def open_audio_stream(video_id, channel, hls=False):
         pass
     finally:
         SLOTS.release()
+    if channel is None:
+        return 503, {"error": "YouTube Music could not stream this track."}
     return 503, {"error": "This YouTube episode could not be streamed as audio."}
 
 

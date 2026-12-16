@@ -3,7 +3,7 @@ FROM python:3.12-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     QUIRE_YOUTUBE_TOOLS=/usr/local/bin ONDIER_DATA=/data QUIRE_PODCAST_DATA=/data
 COPY --from=deno /deno /usr/local/bin/deno
-RUN pip install --no-cache-dir 'yt-dlp[default]==2026.8.19' && \
+RUN pip install --no-cache-dir 'yt-dlp[default]==2026.8.19' 'ytmusicapi==1.12.4' && \
     yt-dlp --version && deno --version
 WORKDIR /app
 COPY app/ ./

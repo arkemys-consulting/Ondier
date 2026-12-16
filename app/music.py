@@ -1,0 +1,117 @@
+"""Public YouTube Music catalogue. No user login data is sent to Ondier."""
+import re
+import threading
+from urllib.parse import urlsplit
+
+from requests import Session, RequestException
+from ytmusicapi import YTMusic
+
+import podcast_streams
+import podcast_videos
+
+IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{2,160}")
+SLOTS = threading.BoundedSemaphore(4)
+
+
+class CatalogueSession(Session):
+    """Allow only the Music catalogue, including on redirects. No ad hosts or ad endpoints."""
+    def send(self, request, **kwargs):
+        url = urlsplit(request.url)
+        if (url.scheme != "https" or url.netloc != "music.youtube.com"
+                or url.path not in {"/", "/youtubei/v1/browse", "/youtubei/v1/search", "/youtubei/v1/next"}):
+            raise RequestException("Not a YouTube Music catalogue request")
+        kwargs["timeout"] = (4, 12)
+        return super().send(request, **kwargs)
+
+
+def artwork(row):
+    for image in reversed(row.get("thumbnails") or []):
+        url = image.get("url") or ""
+        parts = urlsplit(url)
+        if parts.scheme == "https" and parts.netloc.endswith((".ytimg.com", ".googleusercontent.com", ".ggpht.com")):
+            return url
+
+
+def byline(row):
+    artists = ", ".join(a["name"] for a in row.get("artists") or [] if a.get("name"))
+    author = row.get("author") or ""
+    if isinstance(author, dict):
+        author = author.get("name")
+    return artists or (author if isinstance(author, str) else "") or row.get("year") or ""
+
+
+def item(row):
+    # Only emit catalogue items. Never pass through ad renderers, promo links or player responses.
+    kind = row.get("resultType")
+    if row.get("isAvailable") is False or row.get("isAd") or row.get("adId") or row.get("isSponsored"):
+        return
+    title = row.get("title") or row.get("artist")
+    if not title or kind not in (None, "song", "video", "album", "artist", "playlist"):
+        return
+    identifier = row.get("browseId") or row.get("channelId") or ""
+    if row.get("videoId"):
+        identifier = row["videoId"]
+        if not podcast_videos.VIDEO_ID.fullmatch(identifier):
+            return
+        kind = "video" if kind == "video" or row.get("videoType") == "MUSIC_VIDEO_TYPE_OMV" else "song"
+    elif kind == "album" or identifier.startswith("MPRE"):
+        kind = "album"
+    elif kind == "artist" or identifier.startswith("UC"):
+        kind = "artist"
+    else:
+        kind = "playlist"
+        identifier = row.get("playlistId") or identifier.removeprefix("VL")
+    if IDENTIFIER.fullmatch(identifier):
+        return dict(id=identifier, kind=kind, title=title, subtitle=str(byline(row)),
+                    image=artwork(row), duration=row.get("duration") or "")
+
+
+def shelf(title, rows):
+    return {"title": title, "items": [value for row in rows if (value := item(row))]}
+
+
+def catalogue(client, kind, value):
+    sections = []
+    title, subtitle, image = "", "", None
+    if kind == "home":
+        sections = [shelf(group["title"], group["contents"]) for group in client.get_home(8)]
+    elif kind == "search":
+        rows = client.search(value, limit=40)
+        sections = [shelf(label, [row for row in rows if row.get("resultType") == key])
+                    for key, label in (("song", "Songs"), ("video", "Videos"), ("album", "Albums"),
+                                       ("artist", "Artists"), ("playlist", "Playlists"))]
+    elif kind == "artist":
+        artist = client.get_artist(value)
+        title, image = artist["name"], artwork(artist)
+        for key in ("songs", "albums", "singles", "videos", "related"):
+            group = artist.get(key) or {}
+            sections.append(shelf(key.title(), group.get("results") or []))
+    else:
+        if kind == "album":
+            result = client.get_album(value)
+        elif value.startswith("RD"):
+            result = client.get_watch_playlist(playlistId=value, limit=100)
+        else:
+            result = client.get_playlist(value, limit=1000)
+        title, subtitle, image = result.get("title") or "", byline(result), artwork(result)
+        sections = [shelf("Songs", result["tracks"])]
+    return dict(title=title, subtitle=subtitle, image=image, sections=[s for s in sections if s["items"]])
+
+
+def endpoint(query):
+    kind, value = query.get("kind"), query.get("id", "").strip()
+    if kind == "stream" and podcast_videos.VIDEO_ID.fullmatch(value):
+        return podcast_streams.open_music_stream(value)
+    if not (kind == "home" or (kind == "search" and 1 <= len(value) <= 200)
+            or (kind in ("playlist", "album", "artist") and IDENTIFIER.fullmatch(value))):
+        return 400, {"error": "Invalid music request."}
+    if not SLOTS.acquire(timeout=3):
+        return 503, {"error": "Music is busy. Try again shortly."}
+    try:
+        with CatalogueSession() as session:
+            return 200, catalogue(YTMusic(requests_session=session), kind, value)
+    except Exception:
+        # Upstream exceptions may contain request metadata.
+        return 502, {"error": "YouTube Music could not load this page."}
+    finally:
+        SLOTS.release()
