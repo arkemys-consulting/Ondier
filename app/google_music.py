@@ -1,4 +1,4 @@
-"""One read-only Google authorization for the Ondier owner and their native clients."""
+"""Google authorization with optional playlist editing for the Ondier owner and their native clients."""
 from base64 import urlsafe_b64encode
 from hashlib import sha256
 from pathlib import Path
@@ -18,6 +18,35 @@ import music
 
 CALLBACK = '/auth/google/callback'
 SCOPE = 'https://www.googleapis.com/auth/youtube.readonly'
+
+
+EDIT_SCOPE = 'https://www.googleapis.com/auth/youtube.force-ssl'
+
+
+def duration(value):
+    match = re.fullmatch(r'P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?', value or '')
+    if not match:
+        return ''
+    days, hours, minutes, seconds = map(int, match.groups('0'))
+    hours += days * 24
+    return f'{hours}:{minutes:02}:{seconds:02}' if hours else f'{minutes}:{seconds:02}'
+
+
+def add_durations(access, tracks):
+    for start in range(0, len(tracks), 50):
+        batch = tracks[start:start + 50]
+        try:
+            response = requests.get('https://www.googleapis.com/youtube/v3/videos',
+                                    params=dict(part='contentDetails', id=','.join(t['id'] for t in batch),
+                                                fields='items(id,contentDetails/duration)'),
+                                    headers={'Authorization': 'Bearer ' + access}, timeout=5, allow_redirects=False)
+            if response.status_code != 200:
+                break
+            times = {v['id']: duration(v['contentDetails'].get('duration')) for v in response.json()['items']}
+            for track in batch:
+                track['duration'] = times.get(track['id'], '')
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            break  # Keep the playlist playable when metadata is unavailable.
 
 
 class ConsentRequired(Exception):
@@ -75,15 +104,15 @@ class GoogleMusic:
             return None
         return dict(client_id=cid, client_secret=secret)
 
-    def start(self, session, client):
+    def start(self, session, client, scope=SCOPE):
         verifier, state = secrets.token_urlsafe(48), secrets.token_urlsafe(32)
         challenge = urlsafe_b64encode(sha256(verifier.encode()).digest()).decode().rstrip('=')
         # One pending grant per signed-in session. Never overwrite a working grant on cancellation.
         now = time.monotonic()
         self.pending = {k: v for k, v in self.pending.items() if v[0] > now}
-        self.pending[session] = (now + 600, state, verifier, client)
+        self.pending[session] = (now + 600, state, verifier, client, scope)
         return {'url': 'https://accounts.google.com/o/oauth2/v2/auth?' + urlencode(dict(
-            client_id=client['client_id'], redirect_uri=self.redirect, response_type='code', scope=SCOPE,
+            client_id=client['client_id'], redirect_uri=self.redirect, response_type='code', scope=scope,
             state=state, code_challenge=challenge, code_challenge_method='S256',
             access_type='offline', prompt='select_account consent'))}
 
@@ -102,16 +131,16 @@ class GoogleMusic:
         pending = self.pending.get(session)
         if not pending or pending[0] <= time.monotonic() or pending[1] != body.get('state'):
             return 400, {'error': 'This sign-in expired. Connect Google again.'}
-        _, _, verifier, client = self.pending.pop(session)
+        _, _, verifier, client, scope = self.pending.pop(session)
         if not body.get('code') or not isinstance(body['code'], str):
             return 400, {'error': 'Google connection cancelled.'}
         answer = self.token(client, grant_type='authorization_code', code=body['code'],
                             redirect_uri=self.redirect, code_verifier=verifier)
-        if not answer.get('refresh_token') or SCOPE not in answer.get('scope', '').split():
-            return 400, {'error': 'Allow read access to your YouTube playlists.'}
+        if not answer.get('refresh_token') or scope not in answer.get('scope', '').split():
+            return 400, {'error': 'Allow the requested YouTube playlist access.'}
         # Confirm API access before committing the new identity.
         lists = self.playlists(answer['access_token'])
-        self.save(dict(client, refresh_token=answer['refresh_token']))
+        self.save(dict(client, refresh_token=answer['refresh_token'], can_edit=scope == EDIT_SCOPE))
         self.reset()
         self.cache_token(answer)
         self.lists, self.reload_at = lists, time.monotonic() + 60
@@ -126,7 +155,8 @@ class GoogleMusic:
             try:
                 saved = self.read()
                 if method == 'GET' and not action:
-                    return 200, dict(configured=bool(self.application(saved)), connected=bool(saved.get('refresh_token')))
+                    return 200, dict(configured=bool(self.application(saved)), connected=bool(saved.get('refresh_token')),
+                                     **({'canEdit': True} if saved.get('can_edit') else {}))
                 if method == 'DELETE' and not action:
                     if saved and not self.client_file.exists():
                         self.save(dict(client_id=saved['client_id'], client_secret=saved['client_secret'], disconnected=True))
@@ -137,12 +167,12 @@ class GoogleMusic:
                 if method == 'POST' and isinstance(body, dict):
                     identity = sha256(session.encode()).digest()
                     if action == '/start':
-                        if body:
+                        if body and (set(body) != {'editing'} or body['editing'] is not True):
                             return 400, {'error': 'Reload Ondier and try again.'}
                         client = self.application(saved)
                         if not client:
                             return 503, {'error': 'Google sign-in is not configured on this server.'}
-                        return 200, self.start(identity, client)
+                        return 200, self.start(identity, client, EDIT_SCOPE if body else SCOPE)
                     if action == '/finish':
                         return self.finish(identity, body)
                 return 400, {'error': 'Invalid Google connection request.'}
@@ -175,6 +205,9 @@ class GoogleMusic:
                         continue  # Unavailable or deleted video.
                     row['videoId'] = snippet['resourceId']['videoId']
                 if result := music.item(row):
+                    channel = snippet.get('videoOwnerChannelId')
+                    if resource == 'playlistItems' and channel and music.IDENTIFIER.fullmatch(channel):
+                        result['artistID'] = channel
                     yield result
             token = page.get('nextPageToken')
             if not token or token in seen:
@@ -184,6 +217,30 @@ class GoogleMusic:
 
     def playlists(self, access):
         return list(self.rows(access, 'playlists', mine='true'))
+
+    def add_track(self, playlist, video):
+        if not (isinstance(playlist, str) and music.IDENTIFIER.fullmatch(playlist)
+                and isinstance(video, str) and music.podcast_videos.VIDEO_ID.fullmatch(video)):
+            return 400, {'error': 'Invalid playlist or track.'}
+        with self.lock:
+            status, state = self.native('library', '')
+            if status != 200:
+                return status, state
+            if not state.get('canEdit'):
+                return 409, {'error': 'Allow playlist editing in Ondier first.'}
+            if not any(item['id'] == playlist for item in self.lists):
+                return 404, {'error': 'Playlist unavailable.'}
+            try:
+                response = requests.post('https://www.googleapis.com/youtube/v3/playlistItems',
+                                         params={'part': 'snippet'}, headers={'Authorization': 'Bearer ' + self.access},
+                                         json={'snippet': {'playlistId': playlist,
+                                               'resourceId': {'kind': 'youtube#video', 'videoId': video}}},
+                                         timeout=12, allow_redirects=False)
+                if response.status_code in (200, 201):
+                    return 200, {'added': True}
+            except requests.RequestException:
+                return 502, {'error': 'Check the playlist before trying again. YouTube did not confirm the addition.'}
+            return 502, {'error': 'YouTube could not add this track to the playlist.'}
 
     def native(self, kind, value):
         with self.lock:
@@ -203,8 +260,9 @@ class GoogleMusic:
                         if not entry:
                             return 404, {'error': 'Playlist unavailable.'}
                         tracks = list(self.rows(self.access, 'playlistItems', playlistId=value))
+                        add_durations(self.access, tracks)
                         return 200, dict(entry, sections=[dict(title='Songs', items=tracks)])
-                    return 200, dict(connected=True, needsConsent=False, playlists=self.lists)
+                    return 200, dict(connected=True, needsConsent=False, canEdit=bool(saved.get("can_edit")), playlists=self.lists)
             except ConsentRequired:
                 self.reset()
                 self.save({k: saved[k] for k in ('client_id', 'client_secret')})

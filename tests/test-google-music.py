@@ -17,7 +17,7 @@ os.environ['ONDIER_ACCESS_KEY'] = secrets.token_hex(32)
 
 import server
 from accounts import Accounts
-from google_music import GoogleMusic, SCOPE
+from google_music import GoogleMusic, SCOPE, EDIT_SCOPE, duration
 
 
 def response(payload, status=200):
@@ -116,7 +116,8 @@ class TestGoogle(unittest.TestCase):
         playlist = dict(id='PLabc', snippet=dict(title='Private'))
         track = dict(snippet=dict(title='Song', videoOwnerChannelTitle='Artist', resourceId=dict(videoId='abcdefghijk')))
         get.side_effect = [response(dict(items=[], nextPageToken='two')), response(dict(items=[playlist])),
-                           response(dict(items=[playlist])), response(dict(items=[track, track]))]
+                           response(dict(items=[playlist])), response(dict(items=[track, track])),
+                           response(dict(items=[dict(id='abcdefghijk', contentDetails=dict(duration='PT2M42S'))]))]
         params = self.start()
         path = '/api/account/music'
         self.call(path+'/finish', self.cookie, data=params)
@@ -132,6 +133,8 @@ class TestGoogle(unittest.TestCase):
         self.assertNotIn('test-', json.dumps([library, self.call(path, self.cookie)]))
         self.call('/music?kind=personal&id=other', self.key, 404)
         tracks = self.call('/music?kind=personal&id=PLabc', self.key)['sections'][0]['items']
+        self.assertEqual([x['duration'] for x in tracks], ['2:42', '2:42'])
+        self.call('/music?kind=add', self.key, 409, dict(video='abcdefghijk', playlist='PLabc'))
         self.assertEqual([x['id'] for x in tracks], ['abcdefghijk'] * 2)
         server.GOOGLE_MUSIC = self.connection()
         get.side_effect = [response({}, 401)]
@@ -144,6 +147,32 @@ class TestGoogle(unittest.TestCase):
         self.assertEqual(self.call(path, self.cookie), dict(configured=True, connected=False))
         self.start()
         self.assertEqual(self.call('/music?kind=library', self.key)['playlists'], [])
+
+
+    @patch('google_music.requests.get')
+    @patch('google_music.requests.post')
+    def test_edit_opt_in(self, post, get):
+        self.assertEqual(duration('PT1H2M3S'), '1:02:03')
+        self.assertEqual(duration('PT41S'), '0:41')
+        path = '/api/account/music'
+        url = self.call(path+'/start', self.cookie, data={'editing': True})['url']
+        params = parse_qs(urlsplit(url).query)
+        self.assertEqual(params['scope'], [EDIT_SCOPE])
+        post.return_value = response(dict(access_token='access', refresh_token='refresh', expires_in=3600, scope=EDIT_SCOPE))
+        get.return_value = response(dict(items=[dict(id='PLabc', snippet=dict(title='Private'))]))
+        self.call(path+'/finish', self.cookie, data=dict(code='test', state=params['state'][0]))
+        self.assertTrue(self.call('/music?kind=library', self.key)['canEdit'])
+        post.reset_mock()
+        route = '/music?kind=add'
+        body = dict(video='abcdefghijk', playlist='PLabc')
+        self.call(route, self.cookie, 401, body)
+        self.call(route, self.key, 404, dict(body, playlist='PLother'))
+        self.call(route, self.key, 400, dict(body, video='bad'))
+        post.assert_not_called()
+        post.return_value = response({'id':'created'})
+        self.assertTrue(self.call(route, self.key, data=body)['added'])
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs['json']['snippet']['resourceId']['videoId'], body['video'])
 
 
 if __name__ == '__main__':

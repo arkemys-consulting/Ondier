@@ -30,7 +30,7 @@ Open a show, then **Show Settings → Video Matching** to choose a YouTube chann
 
 The server operator configures a Google OAuth web client once per installation. Enable YouTube Data API v3 for the application, allow the intended Google accounts, and register `<ONDIER_ORIGIN>/auth/google/callback` as an exact authorized redirect URI. Use the same HTTPS origin to open Ondier. Store the downloaded web client file privately as `data/google-music-client.json`, readable only by the server owner. Keep it out of source control. Ondier checks the file when the dialog opens.
 
-In **Settings → YouTube Music**, choose **Continue with Google**, select a Google account and approve read-only YouTube access. Roan uses the existing Ondier API key. The server stores the grant encrypted in `data/google-music.enc`. **Disconnect Google** removes the account link for every device and leaves the application configured.
+In **Settings → YouTube Music**, choose **Continue with Google**, select a Google account and approve read-only YouTube access. To add songs, select **Allow Playlist Editing** and authorize the same music account with the optional YouTube management permission (`youtube.force-ssl`). This lets clients with an Ondier account API key add videos to your playlists. Roan uses the existing Ondier API key. The server stores the grant encrypted in `data/google-music.enc`. **Disconnect Google** removes the account link for every device and leaves the application configured.
 
 ## Podcast sync devices
 

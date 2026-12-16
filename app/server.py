@@ -33,7 +33,7 @@ import music
 import google_music
 
 WEB = Path(__file__).parent / 'web'
-VERSION = '1.2.10'
+VERSION = '1.2.11'
 EDITORIAL = Path(__file__).parent / 'editorial'
 ORIGIN = os.environ['ONDIER_ORIGIN'].rstrip('/')
 OWNER = os.environ.get('ONDIER_OWNER', '').casefold()
@@ -642,6 +642,13 @@ class Handler(BaseHTTPRequestHandler):
         return podcast_streams.open_audio_stream(video, channel, hls=hls)
 
     def native(self, path, query):
+        if path == '/music' and self.command == 'POST' and query.get('kind') == 'add':
+            if not self.api_account():
+                return self.reply(403, {'error': 'Use an Ondier account API key.'})
+            body = self.read_json(2048)
+            if not isinstance(body, dict):
+                raise ValueError('Invalid playlist request.')
+            return self.reply(*GOOGLE_MUSIC.add_track(body.get('playlist'), body.get('video')))
         if path in ('/podcasts/subscriptions', '/podcasts/progress') and self.command in ('GET', 'PUT'):
             return self.reply(*podcasts.endpoint(path.rsplit('/', 1)[-1], self.read_json() if self.command == 'PUT' else None))
         if self.command != 'GET':

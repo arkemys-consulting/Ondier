@@ -90,8 +90,16 @@ def item(row):
         kind = "playlist"
         identifier = row.get("playlistId") or identifier.removeprefix("VL")
     if IDENTIFIER.fullmatch(identifier):
-        return dict(id=identifier, kind=kind, title=title, subtitle=str(byline(row)),
-                    image=artwork(row), duration=row.get("duration") or "")
+        result = dict(id=identifier, kind=kind, title=title, subtitle=str(byline(row)),
+                      image=artwork(row), duration=row.get("duration") or row.get("length") or "")
+        if kind in ("song", "video"):
+            artist = next((a.get("id") for a in row.get("artists") or [] if a.get("id")), None)
+            album = row.get("album")
+            if isinstance(artist, str) and IDENTIFIER.fullmatch(artist):
+                result["artistID"] = artist
+            if isinstance(album, dict) and IDENTIFIER.fullmatch(album.get("id") or ""):
+                result.update(albumID=album["id"], albumTitle=album.get("name") or "Album")
+        return result
 
 
 def shelf(title, rows):

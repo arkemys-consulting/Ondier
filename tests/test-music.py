@@ -60,6 +60,12 @@ class MusicTests(unittest.TestCase):
             reply.headers = {"Content-Type": "text/html"}
             self.assertEqual(music.cover(url)[0], 502)
 
+    def test_radio_metadata(self):
+        track = music.item(dict(videoId="abcdefghijk", title="Track", length="3:15",
+                                artists=[dict(id="UCArtist", name="Artist")], album=dict(id="MPREalbum", name="Album")))
+        self.assertEqual((track["artistID"], track["albumID"], track["albumTitle"], track["duration"]),
+                         ("UCArtist", "MPREalbum", "Album", "3:15"))
+
     def test_invalid_queries(self):
         for kind, value in (("search", " "), ("album", "../path"), ("stream", "https://example.org"), ("no", "ok")):
             self.assertEqual(music.endpoint(dict(kind=kind, id=value))[0], 400)

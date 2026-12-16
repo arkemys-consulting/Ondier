@@ -1011,20 +1011,24 @@ async function googleMusic(callback) {
     if (!signedIn || !message.isConnected) return;
     const form = node('form','','account-form');
     if (state.connected) {
-      form.append(node('p', 'Google connected · Playlists available in Roan'));
+      form.append(node('p', state.canEdit ? 'Google connected · Playlist editing enabled' : 'Google connected · Playlists available in Roan'));
     }
     if (state.configured) {
       if (!state.connected) form.append(node('p', 'Allow Ondier to read your YouTube playlists for Roan.'));
       const submit = node('button', state.connected ? 'Change Google Account' : 'Continue with Google', 'add');
+      const edit = node('button', 'Allow Playlist Editing', 'add');
+      if (!state.canEdit) {
+        form.append(node('p', 'To add songs from Roan, authorize YouTube management access for your music account.'), edit);
+      }
       form.append(submit);
       form.onsubmit = async event => {
         event.preventDefault();
-        submit.disabled = true;
+        submit.disabled = edit.disabled = true;
         message.textContent = '';
         try {
-          const {url} = await api(path + '/start', {});
+          const {url} = await api(path + '/start', event.submitter === edit ? {editing:true} : {});
           if (signedIn && form.isConnected) location.assign(url);
-        } catch (error) { message.textContent = error.message; submit.disabled = false; }
+        } catch (error) { message.textContent = error.message; submit.disabled = edit.disabled = false; }
       };
     } else if (!state.connected) {
       const library = anchor('Open YouTube Music', 'https://music.youtube.com/library/playlists');
