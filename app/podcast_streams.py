@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import json
@@ -26,6 +27,8 @@ URI = re.compile(r'(?<=\bURI=)"([^"\r\n]+)"')
 MAX_PLAYLIST = 2_000_000
 MAX_SEGMENT = 32_000_000
 AUDIO_CHUNK = 512 * 1024
+AUDIO_ATTEMPTS = 4
+AUDIO_RETRY_WINDOW = 15
 SLOTS = threading.BoundedSemaphore(3)
 LOCK = threading.Lock()
 SESSIONS = {}
@@ -78,6 +81,9 @@ class Stream:
     audio_channel: str = ""
     video_id: str = ""
     desktop_master: bytes = b""
+    audio_header: bytes = b""
+    audio_failed: bool = False
+    renewal: threading.Lock = field(default_factory=threading.Lock)
 
     def add(self, kind, value):
         with self.lock:
@@ -400,6 +406,123 @@ def audio_response(stream, hls):
     return 200, {"path": f"{PREFIX}{stream.token}/{resource}", "duration": stream.duration}
 
 
+@dataclass
+class AudioSource:
+    url: str
+    agent: str
+    size: int
+    header: bytes
+    duration: float
+    deadline: float
+
+
+def audio_range(url, agent, first, last, size=None):
+    """Read one exact range. With no size, return the total announced upstream."""
+    with upstream(url, agent, f"bytes={first}-{last}") as response:
+        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+        if response.status != 206 or response.headers.get_content_type() != "audio/mp4" or not match:
+            raise ValueError("Invalid upstream audio range")
+        start, end, total = map(int, match.groups())
+        if start != first or end != min(last, total - 1) or (size is not None and total != size):
+            raise ValueError("Invalid upstream audio range")
+        block = response.read(end - start + 1)
+        if len(block) != end - start + 1:
+            raise ValueError("Incomplete upstream audio range")
+        return block, total
+
+
+def audio_source(video_id, channel, size=None, header=None):
+    """Resolve a track to an address that serves it to the end.
+
+    YouTube regularly hands out addresses that refuse everything past the first
+    megabyte, about a minute of music. Another resolution normally gives a whole one.
+    A renewal passes size and header so the new address continues the same file.
+    """
+    started = time.monotonic()
+    partial = None
+    for attempt in range(AUDIO_ATTEMPTS):
+        if attempt and time.monotonic() - started > AUDIO_RETRY_WINDOW:
+            break
+        try:
+            info = video_info("https://www.youtube.com/watch?v=" + video_id, audio_only=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if partial or attempt:
+                break
+            continue
+        duration = float(info.get("duration") or 0)
+        if info.get("id") != video_id or (channel and info.get("channel_id") != channel) or not 0 < duration < math.inf:
+            raise ValueError("Invalid audio source")
+        formats = [f for f in info.get("formats", [])
+                   if f.get("protocol") == "https" and f.get("ext") == "m4a"
+                   and f.get("vcodec") == "none" and f.get("acodec") == "mp4a.40.2"
+                   and upstream_url(f.get("url", ""))]
+        for entry in reversed(formats):
+            url = entry["url"]
+            agent = (entry.get("http_headers") or {}).get("User-Agent", "Quire Contents/1.0")
+            try:
+                start, total = audio_range(url, agent, 0, 65535, size)
+            except (OSError, HTTPException, ValueError):
+                continue
+            if header is not None and start != header:
+                continue
+            now = time.time()
+            expires = parse_qs(urlsplit(url).query).get("expire", [""])[0]
+            deadline = min(now + 5 * 3600, int(expires) - 60) if expires.isdigit() else now + 3600
+            if deadline <= now:
+                continue
+            source = AudioSource(url, agent, total, start, duration, deadline)
+            try:
+                audio_range(url, agent, total - 1, total - 1, total)
+            except (OSError, HTTPException, ValueError):
+                partial = partial or source
+                continue
+            return source
+    if partial and size is None:
+        # Start anyway: send_audio looks for another address when this one stops.
+        return partial
+    raise ValueError("No complete audio source")
+
+
+def renew_audio(stream, failed):
+    """Replace an address that died during playback and keep the client's URL."""
+    with stream.renewal:
+        current = stream.resources[0][1]
+        if current[0] != failed:
+            return current[0]
+        if not SLOTS.acquire(timeout=10):
+            raise ValueError("The audio server is busy")
+        try:
+            source = audio_source(stream.audio_video_id, stream.audio_channel, current[1], stream.audio_header)
+        finally:
+            SLOTS.release()
+        stream.agent = source.agent
+        stream.resources[0] = ("m4a", (source.url, source.size))
+        return source.url
+
+
+def audio_block(stream, url, first, last, length):
+    """Return a block and the address that served it, renewing that address if needed."""
+    for pause in (0.3, None):
+        try:
+            return audio_range(url, stream.agent, first, last, length)[0], url
+        except HTTPError as error:
+            if error.code < 500:
+                break
+        except (OSError, HTTPException, ValueError):
+            pass
+        if pause:
+            time.sleep(pause)
+    try:
+        url = renew_audio(stream, url)
+        block = audio_range(url, stream.agent, first, last, length)[0]
+    except (OSError, HTTPException, ValueError, subprocess.SubprocessError):
+        # The next request for this track must open a new stream.
+        stream.audio_failed = True
+        raise
+    stream.audio_failed = False
+    return block, url
+
+
 def open_music_stream(video_id):
     return _open_audio(video_id, None, True)
 
@@ -416,46 +539,22 @@ def _open_audio(video_id, channel, hls):
     now = time.time()
     with LOCK:
         cached = next((stream for stream in SESSIONS.values()
-                       if stream.audio_video_id == video_id and stream.audio_channel == channel and stream.expires > now + 300), None)
+                       if stream.audio_video_id == video_id and stream.audio_channel == channel
+                       and not stream.audio_failed and stream.expires > now + 300), None)
     if cached:
         return audio_response(cached, hls)
     if not SLOTS.acquire(blocking=False):
         return 503, {"error": "The audio server is busy. Try again in a moment."}
     try:
-        info = video_info("https://www.youtube.com/watch?v=" + video_id, audio_only=True)
-        duration = float(info.get("duration") or 0)
-        if info.get("id") != video_id or (channel and info.get("channel_id") != channel) or not 0 < duration < math.inf:
-            raise ValueError("Invalid audio source")
-        formats = [f for f in info.get("formats", [])
-                   if f.get("protocol") == "https" and f.get("ext") == "m4a"
-                   and f.get("vcodec") == "none" and f.get("acodec") == "mp4a.40.2"
-                   and upstream_url(f.get("url", ""))]
-        for entry in reversed(formats):
-            url = entry["url"]
-            agent = (entry.get("http_headers") or {}).get("User-Agent", "Quire Contents/1.0")
-            try:
-                with upstream(url, agent, "bytes=0-65535") as response:
-                    content_range = response.headers.get("Content-Range", "")
-                    length = re.fullmatch(r"bytes 0-(\d+)/(\d+)", content_range)
-                    if (response.status != 206 or response.headers.get_content_type() != "audio/mp4"
-                            or not length or int(length[1]) != min(65536, int(length[2])) - 1):
-                        continue
-                    header = response.read(int(length[1]) + 1)
-            except (OSError, HTTPException, ValueError):
-                continue
-            now = time.time()
-            expires = parse_qs(urlsplit(url).query).get("expire", [""])[0]
-            deadline = min(now + 5 * 3600, int(expires) - 60) if expires.isdigit() else now + 3600
-            if deadline <= now:
-                continue
-            stream = Stream(secrets.token_hex(24), deadline, agent, duration, audio_video_id=video_id, audio_channel=channel)
-            size = int(length[2])
-            path = stream.add("m4a", (url, size))
-            stream.master = audio_playlist(header, size, path)
-            if stream.master:
-                stream.add("m3u8", None)
-            register(stream, "m4a")
-            return audio_response(stream, hls)
+        source = audio_source(video_id, channel)
+        stream = Stream(secrets.token_hex(24), source.deadline, source.agent, source.duration,
+                        audio_video_id=video_id, audio_channel=channel, audio_header=source.header)
+        path = stream.add("m4a", (source.url, source.size))
+        stream.master = audio_playlist(source.header, source.size, path)
+        if stream.master:
+            stream.add("m3u8", None)
+        register(stream, "m4a")
+        return audio_response(stream, hls)
     except (OSError, HTTPException, ValueError, subprocess.SubprocessError):
         pass
     finally:
@@ -500,19 +599,14 @@ def send_audio(handler, stream, value, head):
         # while fetching it in smaller ranges for startup and seeking.
         for offset in range(first, last + 1, AUDIO_CHUNK):
             end = min(last, offset + AUDIO_CHUNK - 1)
-            expected = f"bytes {offset}-{end}/{length}"
-            with upstream(url, stream.agent, f"bytes={offset}-{end}") as response:
-                if (response.status != 206 or response.headers.get_content_type() != "audio/mp4"
-                        or response.headers.get("Content-Range") != expected):
-                    raise ValueError("Invalid upstream audio range")
-                size = end - offset + 1
-                block = response.read(size)
-                if len(block) != size:
-                    raise ValueError("Incomplete upstream audio range")
-                if not sent:
-                    headers()
-                    sent = True
-                handler.wfile.write(block)
+            try:
+                block, url = audio_block(stream, url, offset, end, length)
+            except subprocess.SubprocessError as error:
+                raise ValueError("Audio renewal failed") from error
+            if not sent:
+                headers()
+                sent = True
+            handler.wfile.write(block)
     except (BrokenPipeError, ConnectionResetError):
         handler.close_connection = True
     except (OSError, HTTPException, ValueError):
@@ -527,6 +621,12 @@ def send_resource(handler, route, head=False):
     token, number, suffix = match.groups() if match else ("", "0", "")
     with LOCK:
         stream = SESSIONS.get(token)
+        if stream is not None and stream.expires > time.time():
+            # Opening other tracks must not evict the one being played.
+            SESSIONS[token] = SESSIONS.pop(token)
+            if stream.audio_video_id:
+                # Its upstream address is renewed separately.
+                stream.expires = max(stream.expires, time.time() + 3600)
     index = int(number)
     if stream is None or stream.expires <= time.time() or index >= len(stream.resources):
         handler.send_error(404)

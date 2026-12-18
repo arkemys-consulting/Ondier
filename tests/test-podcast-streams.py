@@ -1,6 +1,9 @@
 """Regression checks for relaying an indexed podcast HLS playlist."""
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.error import HTTPError
+import io
 import struct
 import sys
 import time
@@ -137,6 +140,98 @@ high.m3u8
         self.stream.master = b"#EXTM3U\n"
         self.assertTrue(relay.audio_response(self.stream, True)[1]["path"].endswith("/1.m3u8"))
         self.assertTrue(relay.audio_response(self.stream, False)[1]["path"].endswith("/0.m4a"))
+
+
+class FakeYouTube:
+    """Addresses that may refuse everything past a limit, like googlevideo.com."""
+
+    def __init__(self, *limits, size=1_500_000):
+        self.data = bytes(i % 251 for i in range(size))
+        self.limits = {f"https://r{i}.googlevideo.com/a": limit for i, limit in enumerate(limits)}
+        self.resolved = 0
+
+    def video_info(self, url, audio_only=False):
+        address = f"https://r{self.resolved}.googlevideo.com/a"
+        self.resolved += 1
+        return {"id": url[-11:], "channel_id": "channel", "duration": 90, "formats": [
+            {"protocol": "https", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "url": address}]}
+
+    def upstream(self, url, agent, byte_range=None):
+        first, last = map(int, byte_range.removeprefix("bytes=").split("-"))
+        limit = self.limits.get(url)
+        if limit is not None and last >= limit:
+            raise HTTPError(url, 403, "Forbidden", {}, None)
+        last = min(last, len(self.data) - 1)
+        headers = {"Content-Range": f"bytes {first}-{last}/{len(self.data)}"}
+        body = io.BytesIO(self.data[first:last + 1])
+        response = SimpleNamespace(status=206, read=body.read, headers=SimpleNamespace(
+            get=headers.get, get_content_type=lambda: "audio/mp4"))
+        return patch.object(self, "response", response, create=True)
+
+
+class AudioRelayTests(unittest.TestCase):
+    VIDEO = "RkSeuaSyVd0"
+
+    def run(self, result=None):
+        with patch.dict(relay.SESSIONS, clear=True):
+            return super().run(result)
+
+    def use(self, youtube):
+        for name in ("video_info", "upstream"):
+            active = patch.object(relay, name, getattr(youtube, name))
+            active.start()
+            self.addCleanup(active.stop)
+        return youtube
+
+    def fetch(self, path, byte_range=None):
+        out = io.BytesIO()
+        handler = SimpleNamespace(headers={"Range": byte_range} if byte_range else {}, wfile=out, status=None,
+                                  close_connection=False, send_header=lambda *_: None, end_headers=lambda: None)
+        handler.send_response = handler.send_error = lambda code: setattr(handler, "status", code)
+        relay.send_resource(handler, path)
+        return handler, out.getvalue()
+
+    def test_opening_skips_an_address_that_stops_after_the_first_megabyte(self):
+        youtube = self.use(FakeYouTube(1_000_000, None))
+        status, body = relay.open_music_stream(self.VIDEO)
+        self.assertEqual((200, 2), (status, youtube.resolved))
+        self.assertEqual(youtube.data, self.fetch(body["path"])[1])
+
+    def test_address_dying_during_playback_is_replaced_without_a_gap(self):
+        youtube = self.use(FakeYouTube(None, 1_000_000, None))
+        path = relay.open_music_stream(self.VIDEO)[1]["path"]
+        youtube.limits["https://r0.googlevideo.com/a"] = 600_000
+        handler, data = self.fetch(path)
+        self.assertEqual((200, False, 3), (handler.status, handler.close_connection, youtube.resolved))
+        self.assertEqual(youtube.data, data)
+        self.assertEqual(youtube.data[700_000:700_100], self.fetch(path, "bytes=700000-700099")[1])
+        self.assertEqual(3, youtube.resolved)
+
+    def test_only_limited_addresses_still_start_then_open_a_new_stream(self):
+        youtube = self.use(FakeYouTube(*[1_000_000] * 30))
+        status, body = relay.open_music_stream(self.VIDEO)
+        self.assertEqual(200, status)
+        self.assertEqual(youtube.data[:100], self.fetch(body["path"], "bytes=0-99")[1])
+        self.assertEqual(502, self.fetch(body["path"], "bytes=1200000-1200099")[0].status)
+        self.assertNotEqual(body["path"], relay.open_music_stream(self.VIDEO)[1]["path"])
+
+    def test_renewal_never_splices_a_different_file(self):
+        youtube = self.use(FakeYouTube(None))
+        path = relay.open_music_stream(self.VIDEO)[1]["path"]
+        youtube.limits["https://r0.googlevideo.com/a"] = 0
+        youtube.data = bytes(len(youtube.data))
+        self.assertEqual(502, self.fetch(path, "bytes=700000-700099")[0].status)
+
+    def test_stream_in_use_survives_expiry_and_many_other_openings(self):
+        youtube = self.use(FakeYouTube(None))
+        path = relay.open_music_stream(self.VIDEO)[1]["path"]
+        stream = next(iter(relay.SESSIONS.values()))
+        stream.expires = time.time() + 5
+        for index in range(40):
+            self.assertEqual(206, self.fetch(path, "bytes=0-9")[0].status)
+            relay.register(relay.Stream(f"{index:048x}", time.time() + 900, "Test", 60), "m3u8")
+        self.assertGreater(stream.expires, time.time() + 3000)
+        self.assertEqual(32, len(relay.SESSIONS))
 
 
 if __name__ == "__main__":
