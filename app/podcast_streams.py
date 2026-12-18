@@ -7,6 +7,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import json
+import logging
 import math
 import os
 import re
@@ -29,9 +30,19 @@ MAX_SEGMENT = 32_000_000
 AUDIO_CHUNK = 512 * 1024
 AUDIO_ATTEMPTS = 4
 AUDIO_RETRY_WINDOW = 15
+# The first fragment and the index, served from memory when playback starts.
+AUDIO_HEAD = 256 * 1024
 SLOTS = threading.BoundedSemaphore(3)
+# Preparing a likely next track never takes the place of one the listener chose.
+PREPARE_SLOTS = threading.BoundedSemaphore(2)
+SLOT_WAIT = 8
 LOCK = threading.Lock()
 SESSIONS = {}
+MAX_SESSIONS = 256
+# YouTube page lookups dominate startup. One lookup serves both audio and video.
+LOOKUPS = {}
+MAX_LOOKUPS = 256
+OPENING = [threading.RLock() for _ in range(64)]
 
 
 def upstream_url(url):
@@ -199,20 +210,79 @@ def captions_for(stream, info):
     return result
 
 
-def video_info(url, *, audio_only=False):
+def youtube_library():
+    """Keep yt-dlp loaded. Starting it for every track costs more than half a second."""
+    try:
+        import yt_dlp
+        return yt_dlp
+    except ImportError:
+        return None
+
+
+def video_info(url):
     tools = Path(os.environ.get("QUIRE_YOUTUBE_TOOLS", Path(__file__).parent / "youtube-playback"))
-    options = ["--extractor-args", "youtube:skip=hls,dash"] if audio_only else []
+    library = youtube_library() if urlsplit(url).hostname == "www.youtube.com" else None
+    if library:
+        options = {"quiet": True, "no_warnings": True, "logger": logging.getLogger("ondier.youtube"),
+                   "cachedir": False, "noplaylist": True, "socket_timeout": 8, "retries": 0,
+                   "js_runtimes": {"deno": {"path": str(tools / "deno")}}}
+        try:
+            with library.YoutubeDL(options) as client:
+                return client.extract_info(url, download=False)
+        except library.utils.YoutubeDLError as error:
+            raise ValueError("YouTube lookup failed") from error
     result = subprocess.run(
         [str(tools / "yt-dlp"), "--ignore-config", "--no-plugin-dirs", "--no-cache-dir", "--no-playlist",
          "--socket-timeout", "8", "--retries", "0", "--js-runtimes", f"deno:{tools / 'deno'}",
-         *options, "--dump-single-json", "--", url],
+         "--dump-single-json", "--", url],
         capture_output=True, check=True, timeout=24,
     )
     return json.loads(result.stdout)
 
 
-def resolve(video_id):
+def youtube_info(video_id, renew=False):
+    with LOCK:
+        known = LOOKUPS.get(video_id)
+    if known and not renew and known[0] > time.time():
+        return known[1]
     info = video_info("https://www.youtube.com/watch?v=" + video_id)
+    if not isinstance(info, dict) or info.get("id") != video_id:
+        raise ValueError("Invalid video")
+    kept = {key: info.get(key) for key in ("id", "channel_id", "duration", "http_headers", "subtitles")}
+    kept["formats"] = [entry for entry in info.get("formats") or []
+                       if entry.get("ext") == "m4a" or entry.get("protocol") in {"m3u8", "m3u8_native"}]
+    kept["automatic_captions"] = {language: tracks for language, tracks in (info.get("automatic_captions") or {}).items()
+                                  if language.endswith("-orig")}
+    with LOCK:
+        LOOKUPS.pop(video_id, None)
+        while len(LOOKUPS) >= MAX_LOOKUPS:
+            del LOOKUPS[next(iter(LOOKUPS))]
+        LOOKUPS[video_id] = (time.time() + 4 * 3600, kept)
+    return kept
+
+
+def opening(video_id):
+    """A click joins the preparation already running for the same track."""
+    return OPENING[hash(video_id) % len(OPENING)]
+
+
+def in_background(task, *arguments):
+    threading.Thread(target=task, args=arguments, daemon=True, name="ondier-stream").start()
+
+
+def resolve(video_id):
+    with LOCK:
+        known = video_id in LOOKUPS
+    try:
+        return resolve_video(video_id, youtube_info(video_id))
+    except (OSError, HTTPException, ValueError):
+        if not known:
+            raise
+        # The addresses kept from the audio lookup may have stopped working.
+        return resolve_video(video_id, youtube_info(video_id, renew=True))
+
+
+def resolve_video(video_id, info):
     duration = float(info.get("duration") or 0)
     if info.get("id") != video_id or not 0 < duration <= 28_800:
         raise ValueError("Invalid video")
@@ -323,22 +393,23 @@ def open_stream(video_id, desktop=False, *, index=None):
 
 
 def open_youtube_video(video_id, desktop=False):
-    now = time.time()
-    with LOCK:
-        cached = next((stream for stream in SESSIONS.values()
-                       if stream.video_id == video_id and stream.expires > now + 300), None)
-    if cached:
-        return video_response(cached, desktop)
-    if not SLOTS.acquire(blocking=False):
-        return 503, {"error": "The video server is busy. Try again in a moment."}
-    try:
-        stream = resolve(video_id)
-    except (OSError, HTTPException, ValueError, subprocess.SubprocessError):
-        return 503, {"error": "This YouTube video could not be streamed. Try again in a moment."}
-    finally:
-        SLOTS.release()
-    register(stream, "m3u8")
-    return video_response(stream, desktop)
+    with opening(video_id):
+        now = time.time()
+        with LOCK:
+            cached = next((stream for stream in SESSIONS.values()
+                           if stream.video_id == video_id and stream.expires > now + 300), None)
+        if cached:
+            return video_response(cached, desktop)
+        if not SLOTS.acquire(timeout=SLOT_WAIT):
+            return 503, {"error": "The video server is busy. Try again in a moment."}
+        try:
+            stream = resolve(video_id)
+        except (OSError, HTTPException, ValueError, subprocess.SubprocessError):
+            return 503, {"error": "This YouTube video could not be streamed. Try again in a moment."}
+        finally:
+            SLOTS.release()
+        register(stream, "m3u8")
+        return video_response(stream, desktop)
 
 
 def video_response(stream, desktop):
@@ -351,7 +422,7 @@ def register(stream, extension):
         for key, previous in tuple(SESSIONS.items()):
             if previous.expires <= time.time():
                 del SESSIONS[key]
-        if len(SESSIONS) >= 32:
+        if len(SESSIONS) >= MAX_SESSIONS:
             del SESSIONS[next(iter(SESSIONS))]
         SESSIONS[stream.token] = stream
     return 200, {"path": f"{PREFIX}{stream.token}/0.{extension}", "duration": stream.duration}
@@ -431,55 +502,65 @@ def audio_range(url, agent, first, last, size=None):
         return block, total
 
 
-def audio_source(video_id, channel, size=None, header=None):
-    """Resolve a track to an address that serves it to the end.
+def audio_candidate(info, channel, size=None, header=None):
+    """Return the best address that starts, and whether it also reaches the end."""
+    duration = float(info.get("duration") or 0)
+    if (channel and info.get("channel_id") != channel) or not 0 < duration < math.inf:
+        raise ValueError("Invalid audio source")
+    formats = [f for f in info.get("formats") or []
+               if f.get("protocol") == "https" and f.get("ext") == "m4a"
+               and f.get("vcodec") == "none" and f.get("acodec") == "mp4a.40.2"
+               and upstream_url(f.get("url", ""))]
+    for entry in reversed(formats):
+        url = entry["url"]
+        agent = (entry.get("http_headers") or {}).get("User-Agent", "Quire Contents/1.0")
+        now = time.time()
+        expires = parse_qs(urlsplit(url).query).get("expire", [""])[0]
+        deadline = min(now + 5 * 3600, int(expires) - 60) if expires.isdigit() else now + 3600
+        if deadline <= now:
+            continue
+        try:
+            start, total = audio_range(url, agent, 0, AUDIO_HEAD - 1, size)
+        except (OSError, HTTPException, ValueError):
+            continue
+        if header is not None and start != header:
+            continue
+        source = AudioSource(url, agent, total, start, duration, deadline)
+        try:
+            audio_range(url, agent, total - 1, total - 1, total)
+        except (OSError, HTTPException, ValueError):
+            return source, False
+        return source, True
+    raise ValueError("No compatible audio source")
+
+
+def audio_source(video_id, channel):
+    """Open a track with a single YouTube lookup whenever possible.
 
     YouTube regularly hands out addresses that refuse everything past the first
-    megabyte, about a minute of music. Another resolution normally gives a whole one.
-    A renewal passes size and header so the new address continues the same file.
+    megabyte, about a minute of music. Playback starts on them at once, and
+    the caller replaces them while that first minute plays.
     """
+    try:
+        return audio_candidate(youtube_info(video_id), channel)
+    except (OSError, HTTPException, ValueError, subprocess.SubprocessError):
+        return audio_candidate(youtube_info(video_id, renew=True), channel)
+
+
+def whole_audio_source(video_id, channel, size, header):
+    """Find another address that serves the same file to its end."""
     started = time.monotonic()
-    partial = None
     for attempt in range(AUDIO_ATTEMPTS):
         if attempt and time.monotonic() - started > AUDIO_RETRY_WINDOW:
             break
         try:
-            info = video_info("https://www.youtube.com/watch?v=" + video_id, audio_only=True)
-        except (OSError, ValueError, subprocess.SubprocessError):
-            if partial or attempt:
+            source, whole = audio_candidate(youtube_info(video_id, renew=True), channel, size, header)
+        except (OSError, HTTPException, ValueError, subprocess.SubprocessError):
+            if attempt:
                 break
             continue
-        duration = float(info.get("duration") or 0)
-        if info.get("id") != video_id or (channel and info.get("channel_id") != channel) or not 0 < duration < math.inf:
-            raise ValueError("Invalid audio source")
-        formats = [f for f in info.get("formats", [])
-                   if f.get("protocol") == "https" and f.get("ext") == "m4a"
-                   and f.get("vcodec") == "none" and f.get("acodec") == "mp4a.40.2"
-                   and upstream_url(f.get("url", ""))]
-        for entry in reversed(formats):
-            url = entry["url"]
-            agent = (entry.get("http_headers") or {}).get("User-Agent", "Quire Contents/1.0")
-            try:
-                start, total = audio_range(url, agent, 0, 65535, size)
-            except (OSError, HTTPException, ValueError):
-                continue
-            if header is not None and start != header:
-                continue
-            now = time.time()
-            expires = parse_qs(urlsplit(url).query).get("expire", [""])[0]
-            deadline = min(now + 5 * 3600, int(expires) - 60) if expires.isdigit() else now + 3600
-            if deadline <= now:
-                continue
-            source = AudioSource(url, agent, total, start, duration, deadline)
-            try:
-                audio_range(url, agent, total - 1, total - 1, total)
-            except (OSError, HTTPException, ValueError):
-                partial = partial or source
-                continue
+        if whole:
             return source
-    if partial and size is None:
-        # Start anyway: send_audio looks for another address when this one stops.
-        return partial
     raise ValueError("No complete audio source")
 
 
@@ -492,12 +573,20 @@ def renew_audio(stream, failed):
         if not SLOTS.acquire(timeout=10):
             raise ValueError("The audio server is busy")
         try:
-            source = audio_source(stream.audio_video_id, stream.audio_channel, current[1], stream.audio_header)
+            source = whole_audio_source(stream.audio_video_id, stream.audio_channel, current[1], stream.audio_header)
         finally:
             SLOTS.release()
         stream.agent = source.agent
         stream.resources[0] = ("m4a", (source.url, source.size))
         return source.url
+
+
+def replace_limited_audio(stream, url):
+    try:
+        renew_audio(stream, url)
+    except (OSError, HTTPException, ValueError, subprocess.SubprocessError):
+        # send_audio tries again when playback reaches the limit.
+        pass
 
 
 def audio_block(stream, url, first, last, length):
@@ -523,8 +612,8 @@ def audio_block(stream, url, first, last, length):
     return block, url
 
 
-def open_music_stream(video_id):
-    return _open_audio(video_id, None, True)
+def open_music_stream(video_id, prepare=False):
+    return _open_audio(video_id, None, True, prepare)
 
 
 def open_audio_stream(video_id, channel, hls=False):
@@ -533,35 +622,38 @@ def open_audio_stream(video_id, channel, hls=False):
     return _open_audio(video_id, channel, hls)
 
 
-def _open_audio(video_id, channel, hls):
+def _open_audio(video_id, channel, hls, prepare=False):
     if not podcast_videos.VIDEO_ID.fullmatch(video_id):
         return 400, {"error": "Invalid YouTube ID."}
-    now = time.time()
-    with LOCK:
-        cached = next((stream for stream in SESSIONS.values()
-                       if stream.audio_video_id == video_id and stream.audio_channel == channel
-                       and not stream.audio_failed and stream.expires > now + 300), None)
-    if cached:
-        return audio_response(cached, hls)
-    if not SLOTS.acquire(blocking=False):
-        return 503, {"error": "The audio server is busy. Try again in a moment."}
-    try:
-        source = audio_source(video_id, channel)
-        stream = Stream(secrets.token_hex(24), source.deadline, source.agent, source.duration,
-                        audio_video_id=video_id, audio_channel=channel, audio_header=source.header)
-        path = stream.add("m4a", (source.url, source.size))
-        stream.master = audio_playlist(source.header, source.size, path)
-        if stream.master:
-            stream.add("m3u8", None)
-        register(stream, "m4a")
-        return audio_response(stream, hls)
-    except (OSError, HTTPException, ValueError, subprocess.SubprocessError):
-        pass
-    finally:
-        SLOTS.release()
-    if channel is None:
-        return 503, {"error": "YouTube Music could not stream this track."}
-    return 503, {"error": "This YouTube episode could not be streamed as audio."}
+    with opening(video_id):
+        now = time.time()
+        with LOCK:
+            cached = next((stream for stream in SESSIONS.values()
+                           if stream.audio_video_id == video_id and stream.audio_channel == channel
+                           and not stream.audio_failed and stream.expires > now + 300), None)
+        if cached:
+            return audio_response(cached, hls)
+        slots = PREPARE_SLOTS if prepare else SLOTS
+        if not slots.acquire(timeout=0 if prepare else SLOT_WAIT):
+            return 503, {"error": "The audio server is busy. Try again in a moment."}
+        try:
+            source, whole = audio_source(video_id, channel)
+            stream = Stream(secrets.token_hex(24), source.deadline, source.agent, source.duration,
+                            audio_video_id=video_id, audio_channel=channel, audio_header=source.header)
+            path = stream.add("m4a", (source.url, source.size))
+            stream.master = audio_playlist(source.header, source.size, path)
+            if stream.master:
+                stream.add("m3u8", None)
+            register(stream, "m4a")
+        except (OSError, HTTPException, ValueError, subprocess.SubprocessError):
+            if channel is None:
+                return 503, {"error": "YouTube Music could not stream this track."}
+            return 503, {"error": "This YouTube episode could not be streamed as audio."}
+        finally:
+            slots.release()
+    if not whole:
+        in_background(replace_limited_audio, stream, source.url)
+    return audio_response(stream, hls)
 
 
 def send_audio(handler, stream, value, head):
@@ -597,12 +689,16 @@ def send_audio(handler, stream, value, head):
     try:
         # YouTube throttles open-ended ranges. Keep the client's range intact
         # while fetching it in smaller ranges for startup and seeking.
-        for offset in range(first, last + 1, AUDIO_CHUNK):
-            end = min(last, offset + AUDIO_CHUNK - 1)
-            try:
-                block, url = audio_block(stream, url, offset, end, length)
-            except subprocess.SubprocessError as error:
-                raise ValueError("Audio renewal failed") from error
+        offset = first
+        while offset <= last:
+            block = stream.audio_header[offset:last + 1]
+            if not block:
+                end = min(last, offset + AUDIO_CHUNK - 1)
+                try:
+                    block, url = audio_block(stream, url, offset, end, length)
+                except subprocess.SubprocessError as error:
+                    raise ValueError("Audio renewal failed") from error
+            offset += len(block)
             if not sent:
                 headers()
                 sent = True

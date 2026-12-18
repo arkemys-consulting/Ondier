@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
+from concurrent.futures import ThreadPoolExecutor
 import io
 import struct
 import sys
@@ -150,7 +151,7 @@ class FakeYouTube:
         self.limits = {f"https://r{i}.googlevideo.com/a": limit for i, limit in enumerate(limits)}
         self.resolved = 0
 
-    def video_info(self, url, audio_only=False):
+    def video_info(self, url):
         address = f"https://r{self.resolved}.googlevideo.com/a"
         self.resolved += 1
         return {"id": url[-11:], "channel_id": "channel", "duration": 90, "formats": [
@@ -173,7 +174,8 @@ class AudioRelayTests(unittest.TestCase):
     VIDEO = "RkSeuaSyVd0"
 
     def run(self, result=None):
-        with patch.dict(relay.SESSIONS, clear=True):
+        with patch.dict(relay.SESSIONS, clear=True), patch.dict(relay.LOOKUPS, clear=True), \
+             patch.object(relay, "in_background", lambda task, *arguments: task(*arguments)):
             return super().run(result)
 
     def use(self, youtube):
@@ -191,9 +193,14 @@ class AudioRelayTests(unittest.TestCase):
         relay.send_resource(handler, path)
         return handler, out.getvalue()
 
-    def test_opening_skips_an_address_that_stops_after_the_first_megabyte(self):
+    def test_limited_address_starts_at_once_and_is_replaced_in_the_background(self):
         youtube = self.use(FakeYouTube(1_000_000, None))
-        status, body = relay.open_music_stream(self.VIDEO)
+        waiting = []
+        with patch.object(relay, "in_background", lambda task, *arguments: waiting.append((task, arguments))):
+            status, body = relay.open_music_stream(self.VIDEO)
+        self.assertEqual((200, 1, 1), (status, youtube.resolved, len(waiting)))
+        task, arguments = waiting[0]
+        task(*arguments)
         self.assertEqual((200, 2), (status, youtube.resolved))
         self.assertEqual(youtube.data, self.fetch(body["path"])[1])
 
@@ -227,11 +234,52 @@ class AudioRelayTests(unittest.TestCase):
         path = relay.open_music_stream(self.VIDEO)[1]["path"]
         stream = next(iter(relay.SESSIONS.values()))
         stream.expires = time.time() + 5
-        for index in range(40):
+        for index in range(relay.MAX_SESSIONS + 8):
             self.assertEqual(206, self.fetch(path, "bytes=0-9")[0].status)
             relay.register(relay.Stream(f"{index:048x}", time.time() + 900, "Test", 60), "m3u8")
         self.assertGreater(stream.expires, time.time() + 3000)
-        self.assertEqual(32, len(relay.SESSIONS))
+        self.assertEqual(relay.MAX_SESSIONS, len(relay.SESSIONS))
+
+    def test_start_of_a_track_is_served_from_memory(self):
+        youtube = self.use(FakeYouTube(None))
+        path = relay.open_music_stream(self.VIDEO)[1]["path"]
+        with patch.object(relay, "upstream", side_effect=AssertionError("unexpected transfer")):
+            self.assertEqual(youtube.data[16:200_000], self.fetch(path, "bytes=16-199999")[1])
+        self.assertEqual(youtube.data[200_000:400_000], self.fetch(path, "bytes=200000-399999")[1])
+
+    def test_audio_and_video_share_one_lookup(self):
+        youtube = self.use(FakeYouTube(None))
+        relay.open_music_stream(self.VIDEO)
+        with patch.object(relay, "resolve_video", return_value=relay.Stream("a" * 48, time.time() + 900, "Test", 90)):
+            self.assertEqual(200, relay.open_youtube_video(self.VIDEO)[0])
+        self.assertEqual(1, youtube.resolved)
+
+    def test_stale_lookup_is_renewed_once_for_video(self):
+        youtube = self.use(FakeYouTube(None, None))
+        relay.open_music_stream(self.VIDEO)
+        with patch.object(relay, "resolve_video", side_effect=[ValueError, relay.Stream("a" * 48, time.time() + 900, "Test", 90)]):
+            self.assertEqual(200, relay.open_youtube_video(self.VIDEO)[0])
+        self.assertEqual(2, youtube.resolved)
+
+    def test_click_joins_the_preparation_of_the_same_track(self):
+        youtube = self.use(FakeYouTube(None, None))
+        slow = youtube.video_info
+        def lookup(url):
+            time.sleep(0.15)
+            return slow(url)
+        with patch.object(relay, "video_info", lookup), ThreadPoolExecutor(2) as pool:
+            prepared = pool.submit(relay.open_music_stream, self.VIDEO, True)
+            time.sleep(0.03)
+            chosen = pool.submit(relay.open_music_stream, self.VIDEO)
+            self.assertEqual(prepared.result(), chosen.result())
+        self.assertEqual(1, youtube.resolved)
+
+    def test_preparations_leave_room_for_the_chosen_track(self):
+        self.use(FakeYouTube(None))
+        held = [relay.PREPARE_SLOTS.acquire(blocking=False) for _ in range(2)]
+        self.addCleanup(lambda: [relay.PREPARE_SLOTS.release() for _ in held])
+        self.assertEqual(503, relay.open_music_stream("ABCDEFGHIJK", prepare=True)[0])
+        self.assertEqual(200, relay.open_music_stream(self.VIDEO)[0])
 
 
 if __name__ == "__main__":

@@ -157,7 +157,7 @@ def endpoint(query):
     if kind == "video" and podcast_videos.VIDEO_ID.fullmatch(value):
         return podcast_streams.open_youtube_video(value, desktop=query.get("profile") == "mpv")
     if kind == "stream" and podcast_videos.VIDEO_ID.fullmatch(value):
-        return podcast_streams.open_music_stream(value)
+        return podcast_streams.open_music_stream(value, prepare=query.get("prepare") == "1")
     if not (kind == "home" or (kind in ("search", "artistSearch") and 1 <= len(value) <= 200)
             or (kind in ("playlist", "album", "artist") and IDENTIFIER.fullmatch(value))):
         return 400, {"error": "Invalid music request."}

@@ -34,7 +34,7 @@ import google_music
 import local_music
 
 WEB = Path(__file__).parent / 'web'
-VERSION = '1.2.21'
+VERSION = '1.2.22'
 EDITORIAL = Path(__file__).parent / 'editorial'
 ORIGIN = os.environ['ONDIER_ORIGIN'].rstrip('/')
 OWNER = os.environ.get('ONDIER_OWNER', '').casefold()
@@ -1147,6 +1147,7 @@ def main():
         threading.Thread(target=backups.schedule, args=(podcasts.ROOT, KEY, indexed), daemon=True,
                          name='ondier-backups').start()
         threading.Thread(target=video_matching.run, args=(Path(__file__).parent,), daemon=True, name='ondier-video-index').start()
+    podcast_streams.in_background(podcast_streams.youtube_library)
     shortcut = ThreadingHTTPServer(('0.0.0.0', 8789), ShortcutHandler)
     threading.Thread(target=shortcut.serve_forever, daemon=True, name='ondier-shortcut').start()
     ThreadingHTTPServer(('0.0.0.0', 8788), Handler).serve_forever()
