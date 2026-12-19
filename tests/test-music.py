@@ -84,6 +84,38 @@ class MusicTests(unittest.TestCase):
         self.assertEqual((track["artistID"], track["albumID"], track["albumTitle"], track["duration"]),
                          ("UCArtist", "MPREalbum", "Album", "3:15"))
 
+    def test_whole_sections(self):
+        client = Mock()
+        song = dict(resultType="song", title="Track", videoId="abcdefghijk")
+        client.search.return_value = [song, dict(song, videoId="bcdefghijkl"), dict(song, title="Again"),
+                                      dict(resultType="episode", title="Talk", videoId="cdefghijklm")]
+        more = music.catalogue(client, "search", "a: b")["sections"][0]["more"]
+        self.assertEqual(more, "search:songs:a: b")
+        page = music.catalogue(client, "section", more)
+        client.search.assert_called_with("a: b", filter="songs", limit=200)
+        self.assertEqual([(i["id"], i["title"]) for i in page["sections"][0]["items"]],
+                         [("abcdefghijk", "Track"), ("bcdefghijkl", "Track")])
+
+        album = dict(title="Album", browseId="MPREalbum")
+        client.get_artist.return_value = dict(
+            name="Artist", songs=dict(browseId="VLOLAK5uy_a", results=[song]),
+            albums=dict(browseId="MPADUCartist", params="ggM%3D", results=[album]),
+            singles=dict(browseId="MPADUCartist", params="bad/params", results=[album]),
+            related=dict(browseId=None, results=[dict(title="Other", browseId="UCother")]))
+        shelves = {s["title"]: s.get("more") for s in music.catalogue(client, "artist", "UCartist")["sections"]}
+        self.assertEqual(shelves, {"Songs": "playlist:OLAK5uy_a", "Albums": "albums:MPADUCartist:ggM%3D",
+                                   "Singles": None, "Related": None})
+        client.get_artist_albums.return_value = [album, dict(album, browseId="MPREother")]
+        self.assertEqual(len(music.catalogue(client, "section", shelves["Albums"])["sections"][0]["items"]), 2)
+        client.get_artist_albums.assert_called_once_with("MPADUCartist", "ggM%3D", limit=None)
+        client.get_playlist.return_value = dict(tracks=[dict(title="Track", videoId="abcdefghijk")])
+        self.assertEqual(len(music.catalogue(client, "section", shelves["Songs"])["sections"][0]["items"]), 1)
+        client.get_playlist.assert_called_once_with("OLAK5uy_a", limit=1000)
+
+        for value in ("", "search:songs:", "search:uploads:a", "albums:UCartist:x", "albums:MPADUC:../a",
+                      "playlist:../a", "home:a:b"):
+            self.assertEqual(music.endpoint(dict(kind="section", id=value))[0], 400)
+
     def test_invalid_queries(self):
         for kind, value in (("search", " "), ("album", "../path"), ("stream", "https://example.org"), ("no", "ok")):
             self.assertEqual(music.endpoint(dict(kind=kind, id=value))[0], 400)

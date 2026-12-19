@@ -108,8 +108,56 @@ def item(row):
         return result
 
 
-def shelf(title, rows):
-    return {"title": title, "items": [value for row in rows if (value := item(row))]}
+def shelf(title, rows, more=None):
+    result = {"title": title, "items": [value for row in rows if (value := item(row))]}
+    if more:
+        result["more"] = more
+    return result
+
+
+SEARCH_SHELVES = (("song", "Songs"), ("video", "Videos"), ("album", "Albums"),
+                  ("artist", "Artists"), ("playlist", "Playlists"))
+SECTION_LIMIT = 200
+ALBUM_PARAMS = re.compile(r"[A-Za-z0-9_%=-]{1,200}")
+
+
+def artist_section(group):
+    """Address of the whole shelf, when the artist page shows only its beginning."""
+    target, params = group.get("browseId") or "", group.get("params") or ""
+    if target.startswith("VL") and IDENTIFIER.fullmatch(target):
+        return "playlist:" + target[2:]
+    if target.startswith("MPAD") and IDENTIFIER.fullmatch(target) and ALBUM_PARAMS.fullmatch(params):
+        return f"albums:{target}:{params}"
+
+
+def section_query(value):
+    """Split an address written by shelf(). None for anything else."""
+    kind, _, rest = value.partition(":")
+    name, _, detail = rest.partition(":")
+    if kind == "search" and name in (label.lower() for _, label in SEARCH_SHELVES) and 1 <= len(detail.strip()) <= 200:
+        return kind, name, detail
+    if kind == "albums" and name.startswith("MPAD") and IDENTIFIER.fullmatch(name) and ALBUM_PARAMS.fullmatch(detail):
+        return kind, name, detail
+    if kind == "playlist" and IDENTIFIER.fullmatch(rest):
+        return kind, rest, ""
+
+
+def section(client, value):
+    kind, name, detail = section_query(value)
+    if kind == "search":
+        key = next(key for key, label in SEARCH_SHELVES if label.lower() == name)
+        rows = [row for row in client.search(detail, filter=name, limit=SECTION_LIMIT) if row.get("resultType") == key]
+    elif kind == "albums":
+        rows = client.get_artist_albums(name, detail, limit=None)
+    else:
+        rows = client.get_playlist(name, limit=1000)["tracks"]
+    result = shelf("", rows)
+    # Successive pages of results overlap.
+    unique = {}
+    for value in result["items"]:
+        unique.setdefault(value["id"], value)
+    result["items"] = list(unique.values())
+    return result
 
 
 def catalogue(client, kind, value):
@@ -122,9 +170,10 @@ def catalogue(client, kind, value):
         sections = [shelf("Artists", [row for row in rows if row.get("resultType") == "artist"])]
     elif kind == "search":
         rows = client.search(value, limit=40)
-        sections = [shelf(label, [row for row in rows if row.get("resultType") == key])
-                    for key, label in (("song", "Songs"), ("video", "Videos"), ("album", "Albums"),
-                                       ("artist", "Artists"), ("playlist", "Playlists"))]
+        sections = [shelf(label, [row for row in rows if row.get("resultType") == key],
+                          f"search:{label.lower()}:{value}") for key, label in SEARCH_SHELVES]
+    elif kind == "section":
+        sections = [section(client, value)]
     elif kind == "artist":
         try:
             artist = client.get_artist(value)
@@ -136,7 +185,7 @@ def catalogue(client, kind, value):
         title, image = artist["name"], artwork(artist)
         for key in ("songs", "albums", "singles", "videos", "related"):
             group = artist.get(key) or {}
-            sections.append(shelf(key.title(), group.get("results") or []))
+            sections.append(shelf(key.title(), group.get("results") or [], artist_section(group)))
     else:
         if kind == "album":
             result = client.get_album(value)
@@ -159,6 +208,7 @@ def endpoint(query):
     if kind == "stream" and podcast_videos.VIDEO_ID.fullmatch(value):
         return podcast_streams.open_music_stream(value, prepare=query.get("prepare") == "1")
     if not (kind == "home" or (kind in ("search", "artistSearch") and 1 <= len(value) <= 200)
+            or (kind == "section" and section_query(value))
             or (kind in ("playlist", "album", "artist") and IDENTIFIER.fullmatch(value))):
         return 400, {"error": "Invalid music request."}
     if not SLOTS.acquire(timeout=3):
