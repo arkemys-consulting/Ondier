@@ -1,6 +1,7 @@
 """Public YouTube Music catalogue. No user login data is sent to Ondier."""
 import re
 import threading
+import unicodedata
 from urllib.parse import urlsplit
 
 from requests import Session, RequestException
@@ -103,6 +104,11 @@ def item(row):
             album = row.get("album")
             if isinstance(artist, str) and IDENTIFIER.fullmatch(artist):
                 result["artistID"] = artist
+            # Each name leads to its own page. artistID alone only reaches the first one.
+            credits = [dict(name=a["name"], id=a["id"]) if isinstance(a.get("id"), str) and IDENTIFIER.fullmatch(a["id"])
+                       else dict(name=a["name"]) for a in row.get("artists") or [] if a.get("name")]
+            if credits:
+                result["artists"] = credits
             if isinstance(album, dict) and IDENTIFIER.fullmatch(album.get("id") or ""):
                 result.update(albumID=album["id"], albumTitle=album.get("name") or "Album")
         return result
@@ -121,9 +127,43 @@ SECTION_LIMIT = 200
 ALBUM_PARAMS = re.compile(r"[A-Za-z0-9_%=-]{1,200}")
 
 
-def artist_section(group):
+def plain(text):
+    folded = unicodedata.normalize("NFKD", text.casefold().replace("’", "'"))
+    return "".join(c for c in folded if not unicodedata.combining(c))
+
+
+OTHER_PERFORMER = re.compile(
+    r"\b(?:hommages?|tribute|covers?|covered|reprises?|karaoke|type beat|lyrics? reaction|reaction|reagit|tuto(?:riel)?|"
+    r"tutorial|lesson|lecon|cours|plays?|joue|chante(?:nt)?|sings?|in the style of|facon|inspired by|"
+    r"playlists?|instrumental|facile|easy|piano version|greatest hits|best songs|meilleure?s? (?:chansons|succes|titres))\b")
+
+
+def names_artist(title, name, channel=""):
+    """The upload presents the artist as its performer, whatever channel published it."""
+    title, name = plain(title), plain(name).strip()
+    if not name or OTHER_PERFORMER.search(title.replace(name, " ")) or OTHER_PERFORMER.search(plain(channel)):
+        return False
+    credit = rf"(?<!\w){re.escape(name)}(?!\w)"
+    if re.search(rf"\b(?:feat|ft)\b\.?[^)\]]*{credit}", title):
+        return True
+    # Inside brackets, a name is usually the writer of a song performed by someone else.
+    title = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", title)
+    parts = [part.strip() for part in re.split(r"\s[-–—]+\s?|\s?[-–—]+\s|\s*[|:\"“”«»]\s*", title) if part.strip()]
+    if " " not in name:
+        # An ordinary word may be a title: Bach - Air. Only trust it in first place.
+        return len(parts) > 1 and re.match(rf"{credit}\s*(?:$|[,&]|et\b|and\b|x\b)", parts[0]) is not None
+    if re.match(rf"\W*{credit}", title) or re.search(rf"\bpar\s+{credit}", title):
+        return True
+    return len(parts) > 1 and any(re.search(credit, part) for part in parts[:2])
+
+
+def artist_section(group, key="", channel="", name=""):
     """Address of the whole shelf, when the artist page shows only its beginning."""
     target, params = group.get("browseId") or "", group.get("params") or ""
+    if key in ("songs", "videos") and group.get("results") and IDENTIFIER.fullmatch(channel) and 1 <= len(name.strip()) <= 200:
+        # YouTube's own list holds official releases only. Search knows the rest.
+        listed = target[2:] if target.startswith("VL") and IDENTIFIER.fullmatch(target) else ""
+        return f"artist:{key}:{channel}:{listed}:{name}"
     if target.startswith("VL") and IDENTIFIER.fullmatch(target):
         return "playlist:" + target[2:]
     if target.startswith("MPAD") and IDENTIFIER.fullmatch(target) and ALBUM_PARAMS.fullmatch(params):
@@ -140,18 +180,35 @@ def section_query(value):
         return kind, name, detail
     if kind == "playlist" and IDENTIFIER.fullmatch(rest):
         return kind, rest, ""
+    if kind == "artist" and name in ("songs", "videos") and detail.count(":") >= 2:
+        channel, listed, artist = detail.split(":", 2)
+        if (IDENTIFIER.fullmatch(channel) and (not listed or IDENTIFIER.fullmatch(listed))
+                and 1 <= len(artist.strip()) <= 200):
+            return kind, name, (channel, listed, artist)
 
 
 def section(client, value):
     kind, name, detail = section_query(value)
-    if kind == "search":
+    more = None
+    if kind == "artist":
+        channel, listed, artist = detail
+        if listed:
+            # The quick list first. Its continuation is the slower search.
+            rows = client.get_playlist(listed, limit=1000)["tracks"]
+            more = f"artist:{name}:{channel}::{artist}"
+        else:
+            rows = [row for row in client.search(artist, filter=name, limit=SECTION_LIMIT * 2)
+                    if row.get("resultType") == name[:-1]
+                    and (any(a.get("id") == channel for a in row.get("artists") or [])
+                         or names_artist(row.get("title") or "", artist, byline(row)))]
+    elif kind == "search":
         key = next(key for key, label in SEARCH_SHELVES if label.lower() == name)
         rows = [row for row in client.search(detail, filter=name, limit=SECTION_LIMIT) if row.get("resultType") == key]
     elif kind == "albums":
         rows = client.get_artist_albums(name, detail, limit=None)
     else:
         rows = client.get_playlist(name, limit=1000)["tracks"]
-    result = shelf("", rows)
+    result = shelf("", rows, more)
     # Successive pages of results overlap.
     unique = {}
     for value in result["items"]:
@@ -185,7 +242,7 @@ def catalogue(client, kind, value):
         title, image = artist["name"], artwork(artist)
         for key in ("songs", "albums", "singles", "videos", "related"):
             group = artist.get(key) or {}
-            sections.append(shelf(key.title(), group.get("results") or [], artist_section(group)))
+            sections.append(shelf(key.title(), group.get("results") or [], artist_section(group, key, value, title)))
     else:
         if kind == "album":
             result = client.get_album(value)

@@ -84,6 +84,15 @@ class MusicTests(unittest.TestCase):
         self.assertEqual((track["artistID"], track["albumID"], track["albumTitle"], track["duration"]),
                          ("UCArtist", "MPREalbum", "Album", "3:15"))
 
+    def test_every_artist_keeps_its_page(self):
+        track = dict(title="Shallow", videoId="abcdefghijk", artists=[
+            dict(name="Lady Gaga", id="UCgaga"), dict(name="Bradley Cooper", id="UCcooper"), dict(name="Guest", id=None)])
+        result = music.item(track)
+        self.assertEqual((result["subtitle"], result["artistID"]), ("Lady Gaga, Bradley Cooper, Guest", "UCgaga"))
+        self.assertEqual(result["artists"], [dict(name="Lady Gaga", id="UCgaga"),
+                                             dict(name="Bradley Cooper", id="UCcooper"), dict(name="Guest")])
+        self.assertNotIn("artists", music.item(dict(title="Upload", videoId="abcdefghijk", author="Channel")))
+
     def test_whole_sections(self):
         client = Mock()
         song = dict(resultType="song", title="Track", videoId="abcdefghijk")
@@ -103,7 +112,7 @@ class MusicTests(unittest.TestCase):
             singles=dict(browseId="MPADUCartist", params="bad/params", results=[album]),
             related=dict(browseId=None, results=[dict(title="Other", browseId="UCother")]))
         shelves = {s["title"]: s.get("more") for s in music.catalogue(client, "artist", "UCartist")["sections"]}
-        self.assertEqual(shelves, {"Songs": "playlist:OLAK5uy_a", "Albums": "albums:MPADUCartist:ggM%3D",
+        self.assertEqual(shelves, {"Songs": "artist:songs:UCartist:OLAK5uy_a:Artist", "Albums": "albums:MPADUCartist:ggM%3D",
                                    "Singles": None, "Related": None})
         client.get_artist_albums.return_value = [album, dict(album, browseId="MPREother")]
         self.assertEqual(len(music.catalogue(client, "section", shelves["Albums"])["sections"][0]["items"]), 2)
@@ -112,9 +121,33 @@ class MusicTests(unittest.TestCase):
         self.assertEqual(len(music.catalogue(client, "section", shelves["Songs"])["sections"][0]["items"]), 1)
         client.get_playlist.assert_called_once_with("OLAK5uy_a", limit=1000)
 
-        for value in ("", "search:songs:", "search:uploads:a", "albums:UCartist:x", "albums:MPADUC:../a",
+        # The official list answers first, and its continuation adds what search credits to the artist.
+        continuation = music.catalogue(client, "section", shelves["Songs"])["sections"][0]["more"]
+        self.assertEqual(continuation, "artist:songs:UCartist::Artist")
+        client.search.return_value = [
+            dict(song, videoId="aaaaaaaaaaa", artists=[dict(name="Other", id="UCo"), dict(name="Artist", id="UCartist")]),
+            dict(song, videoId="bbbbbbbbbbb", title="Artist - Live", artists=[dict(name="Archive", id="UCarchive")]),
+            dict(song, videoId="ccccccccccc", title="The artist way", artists=[dict(name="Someone", id="UCsomeone")])]
+        last = music.catalogue(client, "section", continuation)["sections"][0]
+        self.assertEqual([i["id"] for i in last["items"]], ["aaaaaaaaaaa", "bbbbbbbbbbb"])
+        self.assertNotIn("more", last)
+
+        for value in ("", "search:songs:", "artist:songs:UCartist:../a:Artist", "artist:albums:UCartist::Artist", "artist:songs:UCartist", "search:uploads:a", "albums:UCartist:x", "albums:MPADUC:../a",
                       "playlist:../a", "home:a:b"):
             self.assertEqual(music.endpoint(dict(kind="section", id=value))[0], 400)
+
+    def test_names_the_performer(self):
+        for title, name in (('Serge Gainsbourg "Pauvre Lola" | Archive INA', "Serge Gainsbourg"),
+                            ("Le boomerang - Serge Gainsbourg", "Serge Gainsbourg"), ("Beyonce - Halo", "Beyoncé"),
+                            ("Air - Kelly Watch the Stars", "Air"), ("Bonnie and Clyde (feat. Serge Gainsbourg)", "Serge Gainsbourg")):
+            self.assertTrue(music.names_artist(title, name), title)
+        for title, name in (("Stéphane Blet plays Serge Gainsbourg", "Serge Gainsbourg"), ("Hommage à Serge Gainsbourg", "Serge Gainsbourg"),
+                            ("Serge Gainsbourg - La Javanaise (cover)", "Serge Gainsbourg"), ("Walking on air", "Air"),
+                            ("J.S. Bach - Air", "Air"), ("Au suivant (Jacques Brel) - Iris", "Jacques Brel"),
+                            ("Icare - Quand on n'a que l'amour - Jacques Brel", "Jacques Brel"),
+                            ("Serge Gainsbourg Greatest Hits", "Serge Gainsbourg")):
+            self.assertFalse(music.names_artist(title, name), title)
+        self.assertFalse(music.names_artist("Jacques Brel - Amsterdam", "Jacques Brel", "Muriel Karaoké"))
 
     def test_invalid_queries(self):
         for kind, value in (("search", " "), ("album", "../path"), ("stream", "https://example.org"), ("no", "ok")):
